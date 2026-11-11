@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi, afterEach } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -6,6 +6,7 @@ import { InputFile } from "grammy";
 import type { InputProfilePhoto } from "grammy/types";
 import type { Card } from "../core/types.js";
 import { TelegramDuplicateGuard, TelegramTransport, telegramRetryAfterMs, replyContextFrom, extFromMime, telegramMediaSpec, serviceMessageKind, toTelegramHtml, stripAcpLeak, type TelegramReceipt } from "./telegram.js";
+import { extractWidgetQuery } from "../core/widgets.js";
 
 describe("TelegramDuplicateGuard", () => {
   it("suppresses an identical payload to the same chat inside the window", () => {
@@ -1182,5 +1183,63 @@ describe("video-note send evidence logging", () => {
       expect(line).toContain("message 77");
       expect(line).toContain("note.mp4");
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe("Bot API 10.4 widget methods (widgetApi error surface + caps)", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  type Json = { ok: boolean; result?: unknown; description?: string };
+  function transport(response: (url: string, body: Record<string, unknown>) => Json): { t: TelegramTransport; calls: Array<{ url: string; body: Record<string, unknown> }> } {
+    const t = new TelegramTransport("123:test", ["42"]);
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal("fetch", (url: unknown, init?: { body?: unknown }) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      calls.push({ url: String(url), body });
+      const r = response(String(url), body);
+      return Promise.resolve({ ok: true, json: () => Promise.resolve(r) }) as unknown;
+    });
+    return { t, calls };
+  }
+
+  it("sendWidget posts the spec body and reports the message id", async () => {
+    const { t, calls } = transport((url, body) => {
+      expect(String(url).endsWith("/sendWidget")).toBe(true);
+      expect(body.chat_id).toBe("42");
+      expect(body.allow_queries).toBe(true);
+      return { ok: true, result: { message_id: 77 } };
+    });
+    const r = await t.sendWidget("42", "<p>hi</p>", { chatData: '{"demo":"pibot-widget-demo"}' });
+    expect(r).toEqual({ messageId: 77 });
+    expect(calls).toHaveLength(1);
+  });
+
+  it("refuses oversized HTML before any network call", async () => {
+    const { t, calls } = transport(() => ({ ok: true, result: {} }));
+    await expect(t.sendWidget("42", "x".repeat(32_769))).rejects.toThrow(/32768-byte cap/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("answerWidgetQuery and editMessageWidgetData post the spec field names", async () => {
+    const { t, calls } = transport(() => ({ ok: true, result: true }));
+    await t.answerWidgetQuery("q1", "pong 1");
+    await t.editMessageWidgetData("42", 77, '{"demo":"pibot-widget-demo","n":1,"at":""}');
+    expect(calls[0].url.endsWith("/answerWidgetQuery")).toBe(true);
+    expect(calls[0].body).toEqual({ widget_query_id: "q1", data: "pong 1" });
+    expect(calls[1].url.endsWith("/editMessageWidgetData")).toBe(true);
+    expect(calls[1].body).toEqual({ chat_id: "42", message_id: 77, chat_data: '{"demo":"pibot-widget-demo","n":1,"at":""}' });
+  });
+
+  it("surfaces Telegram's ok:false with its description and never the token", async () => {
+    const { t } = transport(() => ({ ok: false, description: "Bad Request: chat not found" }));
+    await expect(t.answerWidgetQuery("q1")).rejects.toThrow(/chat not found/);
+    await expect(t.answerWidgetQuery("q1").catch((e) => String((e as Error).message))).resolves.not.toMatch(/123:test/);
+  });
+
+  it("extractWidgetQuery reads the raw update; non-widget updates pass through", () => {
+    const good = { widget_query: { id: "q9", data: "ping", from: { id: 555 }, chat: { id: 42 }, message_id: 77 } };
+    expect(extractWidgetQuery(good)).toEqual({ id: "q9", chatId: "42", messageId: 77, data: "ping", senderId: "555" });
+    expect(extractWidgetQuery({ message: { text: "hi" } })).toBeUndefined();
+    expect(extractWidgetQuery({ widget_query: { id: "q1", data: "ping" } })).toEqual({ id: "q1", chatId: "", messageId: undefined, data: "ping", senderId: "" });
   });
 });

@@ -7,6 +7,7 @@ import { Bot, InputFile, type Context } from "grammy";
 import type { InlineKeyboardButton } from "grammy/types";
 import type { Card, DeliveryReceipt, IncomingMedia, PushOptions, ReplyContext, Transport } from "../core/types.js";
 import { truncate } from "../core/util.js";
+import { extractWidgetQuery } from "../core/widgets.js";
 import { DeliveryLedger, type DeliveryRow } from "../core/delivery-ledger.js";
 
 const TG_LIMIT = 4000;
@@ -504,6 +505,8 @@ export class TelegramTransport implements Transport {
   private onMessageCb: ((text: string, chatId: string, reply?: ReplyContext, messageId?: number) => Promise<void>) | null = null;
   private onActionCb: ((action: string, chatId: string) => Promise<void>) | null = null;
   private onPollAnswerCb: ((pollId: string, optionIndex: number, voterId: string) => Promise<void>) | null = null;
+  /** Bot API 10.4 widget_query bridge — the transport carries the raw request; core owns policy. */
+  private onWidgetQueryCb: ((q: import("../core/widgets.js").WidgetQueryEvent) => Promise<void>) | null = null;
   private duplicateGuard = new TelegramDuplicateGuard();
   /**
    * Durable record of every outbound push (bd pibot-qy88): survives a restart, so
@@ -630,6 +633,18 @@ export class TelegramTransport implements Transport {
       if (u.managed_bot && this.onManagedBotCb) {
         const mb = u.managed_bot;
         void this.onManagedBotCb({ creatorId: String(u.managed_bot.user?.id ?? ""), botId: u.managed_bot.bot?.id ?? 0, botUsername: u.managed_bot.bot?.username, firstName: u.managed_bot.bot?.first_name }).catch(() => {});
+      }
+      return next();
+    });
+
+    // Bot API 10.4 widget_query: the sandbox inside a sent widget asked the bot. grammy's typed
+    // update handlers don't know this update key yet, so this is read straight off the raw update.
+    this.bot.use((ctx, next) => {
+      const q = extractWidgetQuery(ctx.update);
+      if (q && this.onWidgetQueryCb) {
+        void this
+          .onWidgetQueryCb(q)
+          .catch((e) => console.error(`[telegram] widget_query handling failed:`, e instanceof Error ? e.message : e));
       }
       return next();
     });
@@ -804,6 +819,47 @@ export class TelegramTransport implements Transport {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ user_id: botUserId, is_access_restricted: restricted }),
     }).then((r) => r.json());
+  }
+
+  /** Raw Bot API call for widget methods grammY's bundled API surface doesn't know. Unlike the
+   *  setManagedBotAccessSettings precedent it surfaces Telegram's ok:false instead of swallowing
+   *  it, and never lets the token (or an error body) reach a log. */
+  private async widgetApi(method: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const r = await fetch(`https://api.telegram.org/bot${(this.bot as unknown as { token: string }).token}/${method}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const j = (await r.json().catch(() => null)) as { ok?: boolean; result?: Record<string, unknown>; description?: string } | null;
+    if (!j?.ok) throw new Error(`telegram ${method} failed: ${(j?.description ?? `HTTP ${r.status}`).slice(0, 200)}`);
+    return j.result ?? {};
+  }
+
+  /** Send a Bot API 10.4 HTML widget card. Byte caps are enforced here so an oversized card
+   *  fails before the network, with the spec-metric reason. */
+  async sendWidget(chatId: string, html: string, opts?: { allowQueries?: boolean; chatData?: string; width?: number; height?: number; caption?: string }): Promise<{ messageId?: number }> {
+    if (Buffer.byteLength(html, "utf8") > 32_768) throw new Error("sendWidget: HTML exceeds the 32768-byte cap");
+    const sent = await this.widgetApi("sendWidget", {
+      chat_id: chatId,
+      html,
+      allow_queries: opts?.allowQueries ?? true,
+      ...(opts?.chatData !== undefined ? { chat_data: opts.chatData } : {}),
+      ...(opts?.width ? { width: opts.width } : {}),
+      ...(opts?.height ? { height: opts.height } : {}),
+      ...(opts?.caption ? { caption: opts.caption } : {}),
+    });
+    const messageId = (sent as { message_id?: unknown }).message_id;
+    return { messageId: typeof messageId === "number" ? messageId : undefined };
+  }
+
+  async answerWidgetQuery(queryId: string, data?: string): Promise<void> {
+    if (data !== undefined && Buffer.byteLength(data, "utf8") > 1_024) throw new Error("answerWidgetQuery: data exceeds the 1024-byte cap");
+    await this.widgetApi("answerWidgetQuery", { widget_query_id: queryId, ...(data !== undefined ? { data } : {}) });
+  }
+
+  async editMessageWidgetData(chatId: string, messageId: number, chatData: string): Promise<void> {
+    if (Buffer.byteLength(chatData, "utf8") > 1_024) throw new Error("editMessageWidgetData: chat_data exceeds the 1024-byte cap");
+    await this.widgetApi("editMessageWidgetData", { chat_id: chatId, message_id: messageId, chat_data: chatData });
   }
 
 
@@ -1111,6 +1167,10 @@ export class TelegramTransport implements Transport {
 
   onManagedBot(cb: (info: { creatorId: string; botId: number; botUsername?: string; firstName?: string }) => Promise<void>): void {
     this.onManagedBotCb = cb;
+  }
+
+  onWidgetQuery(cb: (q: import("../core/widgets.js").WidgetQueryEvent) => Promise<void>): void {
+    this.onWidgetQueryCb = cb;
   }
 
   async sendPoll(chatId: string, question: string, options: string[]): Promise<{ pollId: string }> {

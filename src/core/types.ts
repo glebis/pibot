@@ -194,6 +194,12 @@ export interface Transport {
   sendVideoNote?(chatId: string, filePath: string): Promise<DeliveryReceipt | void>;
   /** Manager-mode bots receive managed-bot creation/token updates (optional) */
   onManagedBot?(cb: (info: { creatorId: string; botId: number; botUsername?: string; firstName?: string }) => Promise<void>): void;
+  /** Bot API 10.4 HTML widgets (optional; private chats only in production). Core gates every
+   *  query on its own demo-marker state — the transport only carries the request. */
+  sendWidget?(chatId: string, html: string, opts?: { allowQueries?: boolean; chatData?: string; width?: number; height?: number; caption?: string }): Promise<{ messageId?: number }>;
+  answerWidgetQuery?(queryId: string, data?: string): Promise<void>;
+  editMessageWidgetData?(chatId: string, messageId: number, chatData: string): Promise<void>;
+  onWidgetQuery?(cb: (q: import("./widgets.js").WidgetQueryEvent) => Promise<void>): void;
 }
 
 // ─── Agent manifest (agents/<name>/agent.json) ──────────────────────────────

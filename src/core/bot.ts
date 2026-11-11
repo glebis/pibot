@@ -68,6 +68,7 @@ import { correctRelativeDateClaims } from "./relative-date-guard.js";
 import { DISPLAY_TIME_ZONE } from "./time-zone.js";
 import { transcriptionGuardForInstructions } from "../plugins/transcription-exec-guard-plugin.js";
 import { DEFAULT_EXEC_ALLOWLIST } from "../plugins/exec-plugin.js";
+import { bumpWidgetDemoState, buildWidgetDemoHtml, initialWidgetDemoState, parseWidgetDemoState, widgetRequestOk, widgetHtmlWithinCaps, type WidgetQueryEvent } from "./widgets.js";
 import { HERDR_AGENTS } from "../plugins/herdr-plugin.js";
 import { classifyModelError, ModelCascade, specProvider } from "./cascade.js";
 import type { DeadLetterSource, ModelErrorClass } from "./cascade.js";
@@ -812,6 +813,60 @@ export class PiBot implements HeartbeatHost {
     }
     if (t.onManagedBot) {
       t.onManagedBot(async (info) => this.handleManagedBot(t, info).catch((e) => console.error("[bot] managed bot error:", e)));
+    }
+    if (t.onWidgetQuery) {
+      t.onWidgetQuery((q) => this.handleWidgetQuery(t, q).catch((e) => console.error("[bot] widget query error:", e instanceof Error ? e.message : e)));
+    }
+  }
+
+  /** chat state of every demo widget card we sent, keyed transport:chatId:messageId — bounded so a
+   *  forgotten card can never grow the map. Unknown keys (e.g. after a restart) make queries inert. */
+  private widgetDemoStates = new Map<string, string>();
+
+  /** Bot API 10.4: a widget inside a message we sent asked the bot. Policy lives here, not in the
+   *  transport: private chats only, DEMO-marker state only (parseWidgetDemoState refuses anything
+   *  else), state edit strictly BEFORE answering (an answer never changes widget state — spec). */
+  private async handleWidgetQuery(t: Transport, q: WidgetQueryEvent): Promise<void> {
+    if (!t.answerWidgetQuery || !t.editMessageWidgetData || !t.sendWidget) return; // widget-less transport, nothing to do
+    // every handled card is a demo card; anything else (other senders' widgets, client-invented
+    // data) is ignored without answering so the client times its query out silently
+    if (!/^[1-9]\d*$/.test(q.chatId) || q.messageId === undefined) return; // production: private chats only
+    const key = `${t.name}:${q.chatId}:${q.messageId}`;
+    if (!this.widgetDemoStates.has(key)) return;
+    const atIso = new Date().toISOString();
+    const { next } = bumpWidgetDemoState(this.widgetDemoStates.get(key), atIso);
+    if (widgetRequestOk(q.data) && next) {
+      await t.editMessageWidgetData(q.chatId, q.messageId, next); // state first, then the answer
+      this.widgetDemoStates.set(key, next);
+      const answered = parseWidgetDemoState(next);
+      await t.answerWidgetQuery(q.id, `pong ${answered?.n ?? 0}`);
+    } else {
+      await t.answerWidgetQuery(q.id); // unknown request for a card we own: ack, no state change
+    }
+  }
+
+  /** /widgetdemo — send the interactive widget probe card (private owner chats only). */
+  private async commandWidgetDemo(t: Transport, chatId: string): Promise<void> {
+    if (!/^[1-9]\d*$/.test(chatId)) {
+      await t.push(chatId, { text: "Widget cards currently only work in private chats with the bot — send this in our direct chat." });
+      return;
+    }
+    if (!t.sendWidget || !t.answerWidgetQuery || !t.editMessageWidgetData) {
+      await t.notifyError(chatId, "this transport cannot send widget cards yet");
+      return;
+    }
+    const html = buildWidgetDemoHtml();
+    if (!widgetHtmlWithinCaps(html)) {
+      await t.notifyError(chatId, "widget demo HTML exceeds the spec caps — refusing to send");
+      return;
+    }
+    const chatData = initialWidgetDemoState();
+    const sent = await t.sendWidget(chatId, html, { allowQueries: true, chatData });
+    if (sent.messageId !== undefined) {
+      const key = `${t.name}:${chatId}:${sent.messageId}`;
+      this.widgetDemoStates.set(key, chatData);
+      while (this.widgetDemoStates.size > 100) this.widgetDemoStates.delete(this.widgetDemoStates.keys().next().value as string);
+      await t.push(chatId, { text: "Card sent — tap its button; the counter inside is bot-written state. /widgetdemo sends another." });
     }
   }
 
@@ -2672,6 +2727,7 @@ export class PiBot implements HeartbeatHost {
     if (goal) return await this.commandGoal(t, chatId, (goal[1] ?? "").trim());
     const cont = /^\/continue$/i.exec(text.trim());
     if (cont) return await this.commandContinue(t, chatId);
+    if (command === "widgetdemo") return void (await this.commandWidgetDemo(t, chatId));
     this.commandHandler ??= createCommandHandler(this.commandContext());
     return await this.commandHandler(t, chatId, text);
     }finally{scope.close();}
