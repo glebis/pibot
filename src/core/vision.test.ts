@@ -1,8 +1,8 @@
 import { describe, expect, it, vi, afterEach, beforeAll } from "vitest";
 import * as os from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describeImage, mimeForImagePath, selectVisionModel, type VisionModelRuntimeLike } from "./vision.js";
+import { testTmpDir } from "../test-temp.js";
 
 function runtime(models: Array<{ provider: string; id: string; input?: string[] }>, authFailures: string[] = []): VisionModelRuntimeLike & { complete: ReturnType<typeof vi.fn> } {
   return {
@@ -44,7 +44,7 @@ describe("selectVisionModel", () => {
 describe("describeImage", () => {
   let shot: string;
   beforeAll(() => {
-    shot = join(os.mkdtempSync(join(tmpdir(), "vision-test-")), "shot.png");
+    shot = join(testTmpDir("vision-test-"), "shot.png");
     os.writeFileSync(shot, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
   });
 

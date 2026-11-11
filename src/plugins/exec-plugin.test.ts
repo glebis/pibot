@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI, InlineExtension, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_EXEC_ALLOWLIST, execPlugin, resolveExec, validateGroqKeySetup, type ExecAllowEntry } from "./exec-plugin.js";
+import { testTmpDir } from "../test-temp.js";
 
 function factoryOf(ext: InlineExtension): (pi: ExtensionAPI) => void {
   return typeof ext === "function" ? ext : ext.factory;
@@ -46,7 +47,7 @@ describe("exec plugin allowlist resolution", () => {
   let allow: ExecAllowEntry[];
 
   beforeEach(() => {
-    agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-exec-"));
+    agentDir = testTmpDir("pibot-exec-");
     allow = makeFakeBins(agentDir);
   });
 
@@ -168,7 +169,7 @@ describe("default allowlist hardening (bypass regressions)", () => {
   const deps = () => ({ workspace: agentDir, agentDir });
 
   beforeEach(() => {
-    agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-exec-hard-"));
+    agentDir = testTmpDir("pibot-exec-hard-");
     const binDir = path.join(agentDir, "bin");
     fs.mkdirSync(binDir, { recursive: true });
     bins = {};
@@ -383,11 +384,85 @@ describe("default allowlist hardening (bypass regressions)", () => {
       expect((await curl20("-sL", "-o", "/tmp/x", "https://a.example/x")).error).toMatch(/pinned|exactly one/);
     });
   });
+
+  describe("agent-browser posting loop (--cdp 9240 pin)", () => {
+    const ab = (...args: string[]) => run("agent-browser:--cdp 9240", ...args);
+
+    it("requires the --cdp 9240 pin prefix; bare calls and other ports are refused", async () => {
+      expect((await ab("open", "https://x.com/home")).error).toMatch(/pinned to --cdp 9240/);
+      expect((await ab("--cdp", "9222", "open", "https://x.com/home")).error).toMatch(/pinned to --cdp 9240/);
+    });
+
+    it("runs the posting loop verbatim, args untouched", async () => {
+      const ok: string[][] = [
+        ["--cdp", "9240", "--session", "ab12cd", "open", "https://x.com/compose/post"],
+        ["--cdp", "9240", "--session", "ab12cd", "snapshot", "-i"],
+        ["--cdp", "9240", "snapshot", "-d", "3", "-s", "[data-testid='toolBar']"],
+        ["--cdp", "9240", "click", "@e5"],
+        ["--cdp", "9240", "type", "@e3", "- hello from the vault"], // tweet copy may start with a dash
+        ["--cdp", "9240", "fill", "@e3", "It's live — read on"],
+        ["--cdp", "9240", "press", "Enter"],
+        ["--cdp", "9240", "get", "text", "@e9"],
+        ["--cdp", "9240", "get", "url"],
+        ["--cdp", "9240", "is", "visible", "@e2"],
+        ["--cdp", "9240", "wait", "500"],
+        ["--cdp", "9240", "wait", "@e7"],
+        ["--cdp", "9240", "keyboard", "type", "done"],
+        ["--cdp", "9240", "scroll", "down", "300"],
+        ["--cdp", "9240", "tab", "new", "https://x.com/intent/post?text=hi"],
+        ["--cdp", "9240", "screenshot", "shots/post.png"],
+        ["--cdp", "9240", "--json", "get", "title"],
+      ];
+      for (const args of ok) {
+        const r = await ab(...args);
+        expect(r.error, args.join(" ")).toBeUndefined();
+        expect(r.argv.slice(1)).toEqual(args);
+      }
+    });
+
+    it("refuses everything outside the posting loop", async () => {
+      const bad: string[][] = [
+        ["--cdp", "9240", "eval", "navigator.webdriver"],
+        ["--cdp", "9240", "chat", "post to x"],
+        ["--cdp", "9240", "batch", "open", "https://x.com"],
+        ["--cdp", "9240", "upload", "input[type=file]", "/tmp/f.zip"],
+        ["--cdp", "9240", "download", "@e1", "/tmp/f.zip"],
+        ["--cdp", "9240", "pdf", "/tmp/f.pdf"],
+        ["--cdp", "9240", "connect", "9240"],
+        ["--cdp", "9240", "cookies", "get"],
+        ["--cdp", "9240", "storage", "local"],
+        ["--cdp", "9240", "auth", "save", "x"],
+        ["--cdp", "9240", "set", "viewport", "100", "100"],
+        ["--cdp", "9240", "network", "requests"],
+        ["--cdp", "9240", "clipboard", "read"],
+        ["--cdp", "9240", "record", "start", "/tmp/f.webm"],
+        ["--cdp", "9240", "trace", "start"],
+        ["--cdp", "9240", "dashboard", "start"],
+        ["--cdp", "9240", "tab", "close"],
+        ["--cdp", "9240", "open", "http://insecure.example/x"],
+        ["--cdp", "9240", "open", "file:///etc/passwd"],
+        ["--cdp", "9240", "--args", "--no-sandbox", "open", "https://x.com"],
+        ["--cdp", "9240", "--proxy", "http://user:pass@1.2.3.4", "open", "https://x.com"],
+        ["--cdp", "9240", "--user-agent", "evil", "open", "https://x.com"],
+        ["--cdp", "9240", "screenshot", "/tmp/evil.png"],
+        ["--cdp", "9240", "screenshot", "skills/x.png"],
+        ["--cdp", "9240", "get", "bogus", "@e1"],
+        ["--cdp", "9240", "is", "bogus", "@e1"],
+        ["--cdp", "9240", "snapshot", "--annotate"],
+        ["--cdp", "9240", "scroll", "diagonal"],
+        ["--cdp", "9240", "keyboard", "type"],
+      ];
+      for (const args of bad) {
+        const r = await ab(...args);
+        expect(r.error, args.join(" ")).toBeDefined();
+      }
+    });
+  });
 });
 
 describe("exec plugin tool", () => {
   it("classifies actual pinned Groq parts exec_run failures without forwarding wrapper replacement prose", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-groq-exec-"));
+    const dir = testTmpDir("pibot-groq-exec-");
     const bin = path.join(dir, "mock-python3");
     const pin = path.join(os.homedir(), ".agents/skills/groq-parts/scripts/groq_parts.py");
     const cases = [
@@ -427,7 +502,7 @@ describe("exec plugin tool", () => {
   });
 
   it("scopes a timeout to Groq parts even when a sibling command succeeded", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-groq-exec-"));
+    const dir = testTmpDir("pibot-groq-exec-");
     const bin = path.join(dir, "mock-python3");
     const pin = path.join(os.homedir(), ".agents/skills/groq-parts/scripts/groq_parts.py");
     try {
@@ -451,7 +526,7 @@ describe("exec plugin tool", () => {
   });
 
   it("registers exec_run and runs an allowlisted command end-to-end", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-exec-tool-"));
+    const dir = testTmpDir("pibot-exec-tool-");
     try {
       const { pi, tools } = captureTools();
       factoryOf(execPlugin({ workspace: dir, agentDir: dir, allowlist: [{ bin: "/bin/echo" }], timeoutMs: 5_000 }))(pi);
@@ -466,7 +541,7 @@ describe("exec plugin tool", () => {
   });
 
   it("reports non-zero exits with captured output instead of throwing", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-exec-tool-"));
+    const dir = testTmpDir("pibot-exec-tool-");
     try {
       const { pi, tools } = captureTools();
       factoryOf(execPlugin({ workspace: dir, agentDir: dir, allowlist: [{ bin: "/bin/sh" }], timeoutMs: 5_000 }))(pi);
@@ -479,7 +554,7 @@ describe("exec plugin tool", () => {
   });
 });
   it("groq-parts pin: pin-only wrapper takes exactly one existing-file positional; dash args refused", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-groq-"));
+    const dir = testTmpDir("pibot-groq-");
     const py = path.join(dir, "fake-py");
     fs.writeFileSync(py, "#!/bin/sh\nexit 0\n");
     fs.chmodSync(py, 0o755);
@@ -497,7 +572,7 @@ describe("exec plugin tool", () => {
   });
 
   it("vtt-text pin: exactly one file positional, no flags, mirrored to production allowlist", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-vtt-"));
+    const dir = testTmpDir("pibot-vtt-");
     try {
       const py = path.join(dir, "fake-py");
       fs.writeFileSync(py, "#!/bin/sh\nexit 0\n");
@@ -526,7 +601,7 @@ describe("exec plugin tool", () => {
 
 
   it("groq key setup: production allowlist refuses unattended interactive intake and never reports the key invalid", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-groqsetup-"));
+    const dir = testTmpDir("pibot-groqsetup-");
     try {
       const pin = path.join(os.homedir(), ".agents/skills/groq-parts/scripts/groq_key_setup.py");
       const entry = DEFAULT_EXEC_ALLOWLIST.find((item) => item.pin?.[0] === pin);
@@ -564,7 +639,7 @@ describe("exec plugin tool", () => {
   })();
 
   it.skipIf(!python3)("production resolution refuses key-setup before any spawn for bare and absolute interpreter argv", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-groqsetup-"));
+    const dir = testTmpDir("pibot-groqsetup-");
     try {
       const pin = path.join(os.homedir(), ".agents/skills/groq-parts/scripts/groq_key_setup.py");
       for (const interpreter of ["python3", python3!]) {
@@ -584,7 +659,7 @@ describe("exec plugin tool", () => {
 
 describe('exec trace tools', () => {
   it('registers private audit search and confined output reader, and traces refusals', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'exec-audit-tools-'));
+    const dir = testTmpDir('exec-audit-tools-');
     try {
       const { pi, tools } = captureTools();
       factoryOf(execPlugin({ agentDir: dir, workspace: dir, allowlist: [] }))(pi);
@@ -609,7 +684,7 @@ describe('exec trace tools', () => {
 
 describe('exec outcome audit', () => {
   it('records actual success and failure while keeping stdout out of the audit', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'exec-outcomes-'));
+    const dir = testTmpDir('exec-outcomes-');
     try {
       const script = path.join(dir, 'exit-two'); fs.writeFileSync(script, '#!/bin/sh\nexit 2\n'); fs.chmodSync(script, 0o700);
       const { pi, tools } = captureTools();
@@ -624,8 +699,8 @@ describe('exec outcome audit', () => {
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
   it('never starts a command when the audit boundary is unsafe', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'exec-fail-closed-'));
-    const other = fs.mkdtempSync(path.join(os.tmpdir(), 'exec-symlink-'));
+    const dir = testTmpDir('exec-fail-closed-');
+    const other = testTmpDir('exec-symlink-');
     try {
       fs.symlinkSync(other, path.join(dir, 'runtime'));
       const marker = path.join(dir, 'should-not-exist');
@@ -641,7 +716,7 @@ describe('exec outcome audit', () => {
 
 describe("yt-dlp impersonation flags", () => {
   it("allows --list-impersonate-targets and a client-token --impersonate value", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "execytimp-"));
+    const dir = testTmpDir("execytimp-");
     try {
       const allow = DEFAULT_EXEC_ALLOWLIST.filter((e) => e.bin === "yt-dlp");
       const list = await resolveExec(["yt-dlp", "--list-impersonate-targets"], { agentDir: dir, workspace: dir }, allow);
@@ -654,7 +729,7 @@ describe("yt-dlp impersonation flags", () => {
   });
 
   it("still refuses an impersonate value that is not a client token", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "execytimp-"));
+    const dir = testTmpDir("execytimp-");
     try {
       const allow = DEFAULT_EXEC_ALLOWLIST.filter((e) => e.bin === "yt-dlp");
       const bad = await resolveExec(["yt-dlp", "--impersonate", "chrome; rm -rf /", "https://youtu.be/x"], { agentDir: dir, workspace: dir }, allow);
@@ -665,7 +740,7 @@ describe("yt-dlp impersonation flags", () => {
 
 describe("yt-dlp description metadata flag", () => {
   it("allowlists --write-description for https URLs (workspace-relative outputs)", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "yt-desc-"));
+    const dir = testTmpDir("yt-desc-");
     try {
       const allow = DEFAULT_EXEC_ALLOWLIST.filter((e) => e.bin === "yt-dlp");
       const r = await resolveExec(["yt-dlp", "--skip-download", "--write-description", "--write-subs", "https://www.youtube.com/watch?v=N8mV_E3IcZU"], { agentDir: dir, workspace: dir }, allow);
@@ -677,7 +752,7 @@ describe("yt-dlp description metadata flag", () => {
 
 describe("yt-dlp simulate-control flags", () => {
   it("allowlists --no-simulate plus other benign fetch-mode flags", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "yt-sim-"));
+    const dir = testTmpDir("yt-sim-");
     try {
       const allow = DEFAULT_EXEC_ALLOWLIST.filter((e) => e.bin === "yt-dlp");
       const r = await resolveExec(["yt-dlp", "--skip-download", "--no-simulate", "--ignore-config", "--write-subs", "--print", "title", "https://youtu.be/N8mV_E3IcZU"], { agentDir: dir, workspace: dir }, allow);

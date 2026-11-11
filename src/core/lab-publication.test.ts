@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import { LabPublicationSync } from './lab-publication.js';
+import { testTmpDir } from '../test-temp.js';
 
 describe('published lab posts', () => {
   let root: string; let sync: LabPublicationSync;
@@ -11,7 +11,7 @@ describe('published lab posts', () => {
   const feed = (meetings: unknown[] = [meeting()], extra = {}) => vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ cohort: 'goal-driven-ai-01', meetings, ...extra }))));
   const lessons = () => fs.existsSync(path.join(root, 'lessons')) ? fs.readdirSync(path.join(root, 'lessons')) : [];
   beforeEach(() => {
-    root = fs.mkdtempSync(path.join(os.tmpdir(), 'lab-publication-')); sync = new LabPublicationSync(root);
+    root = testTmpDir('lab-publication-'); sync = new LabPublicationSync(root);
     write('participants.json', { participants: [{ key: 'alice', identity_status: 'confirmed', telegram_user_id: '42' }, { key: 'bob', identity_status: 'confirmed', telegram_user_id: '43' }] });
     write('participants/alice/homework.md', 'Alice unique task'); write('participants/bob/homework.md', 'Bob unique task');
   });

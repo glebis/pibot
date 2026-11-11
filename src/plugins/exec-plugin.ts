@@ -178,6 +178,137 @@ export function validateGroqKeySetup(rest: string[], deps: ExecPluginDeps): Exec
 }
 
 /**
+ * agent-browser drives ONLY the dedicated browser-mate posting profile: the entry pins `--cdp 9240`
+ * as a required prefix, so no other port/browser (and nothing agent-browser could launch itself) is
+ * reachable. The validator curates a posting-loop command set with tiny shape rules; anything that
+ * runs page JS (eval), touches files or browser state (upload, download, cookies, storage, state,
+ * auth, set, network, headers), runs AI/batch wrappers or whole-invocation wrappers (chat, batch),
+ * records, streams, installs, upgrades or binds a dashboard port is absent from the table and
+ * refused. Unknown --flags are refused outright (launch-flag smuggling); the snapshot flags (-i/-u/-c/-d/-s) plus --session/--json
+ * are the only ones. Text arguments are free prose (tweet copy may start with "-"); screenshot target
+ * paths must stay inside the agent's workspace or agent dir, canonicalized and symlink-checked like
+ * the other path policies. The owner signs into the profile once; agents never attempt login.
+ */
+const AB_SESSION_RE = /^[A-Za-z0-9._-]{1,32}$/;
+const AB_INT_RE = /^\d{1,5}$/;
+const AB_SELECTOR_RE = /^(?!-)[\s\S]{1,300}$/;
+const AB_URL_RE = /^https:\/\/[A-Za-z0-9._~:-]+(\/[\S]{0,2000})?$/;
+const AB_ATTR_RE = /^[A-Za-z0-9:_-]{1,40}$/;
+const AB_ARG_MAX = 4000;
+const AB_ARGS_MAX = 12;
+
+type AbShape = { min: number; max: number; check?: (pos: string[]) => string | undefined };
+
+const AB_SUBCOMMANDS: Record<string, AbShape> = {
+  open: { min: 1, max: 1, check: (p) => (AB_URL_RE.test(p[0]) ? undefined : "URL must be an https:// link") },
+  back: { min: 0, max: 0 },
+  forward: { min: 0, max: 0 },
+  reload: { min: 0, max: 0 },
+  click: { min: 1, max: 1 },
+  dblclick: { min: 1, max: 1 },
+  hover: { min: 1, max: 1 },
+  focus: { min: 1, max: 1 },
+  scrollintoview: { min: 1, max: 1 },
+  check: { min: 1, max: 1 },
+  uncheck: { min: 1, max: 1 },
+  press: { min: 1, max: 1 },
+  type: { min: 2, max: 2 },
+  fill: { min: 2, max: 2 },
+  select: { min: 2, max: 8 },
+  scroll: {
+    min: 1,
+    max: 2,
+    check: (p) =>
+      !AB_SCROLLOK(p[0])
+        ? "direction must be up/down/left/right"
+        : p[1] !== undefined && !AB_INT_RE.test(p[1])
+          ? "scroll amount must be an integer"
+          : undefined,
+  },
+  keyboard: { min: 2, max: 2, check: (p) => (AB_KEYS.has(p[0]) ? undefined : "subcommand must be type or inserttext") },
+  snapshot: { min: 0, max: 0 },
+  screenshot: { min: 0, max: 1 },
+  get: {
+    min: 1,
+    max: 2,
+    check: (p) =>
+      !AB_GETS.has(p[0]) || (p[0] === "attr" && (p[1] === undefined || !AB_ATTR_RE.test(p[1])))
+        ? "first word must be text/html/value/title/url/count/box/attr (attr takes an attribute name)"
+        : undefined,
+  },
+  is: { min: 2, max: 2, check: (p) => (AB_IS.has(p[0]) ? undefined : "first word must be visible/enabled/checked") },
+  wait: { min: 1, max: 1, check: (p) => (AB_INT_RE.test(p[0]) || AB_SELECTOR_RE.test(p[0]) ? undefined : "wait takes milliseconds or a selector") },
+  tab: {
+    min: 1,
+    max: 2,
+    // tab close is excluded on purpose: closing the compose tab mid-post is a state reset
+    check: (p) =>
+      p[0] === "list" || /^\d+$/.test(p[0])
+        ? undefined
+        : p[0] === "new" && AB_URL_RE.test(p[1] ?? "")
+          ? undefined
+          : "tab accepts list, a tab number, or new plus an https:// URL",
+  },
+};
+const AB_SCROLLOK = (v: string) => v === "up" || v === "down" || v === "left" || v === "right";
+const AB_KEYS = new Set(["type", "inserttext"]);
+const AB_GETS = new Set(["text", "html", "value", "title", "url", "count", "box", "attr"]);
+const AB_IS = new Set(["visible", "enabled", "checked"]);
+
+/** screenshot path policy, same roots and protection as yt-dlp output paths. */
+function abScreenshotPathOk(v: string, deps: ExecPluginDeps): boolean {
+  if (v.includes("\u0000")) return false;
+  const resolved = canonicalize(path.resolve(deps.workspace, resolveTilde(v)));
+  if (!resolved) return false;
+  const roots = [deps.workspace, deps.agentDir].map((r) => {
+    try {
+      return fs.realpathSync(path.resolve(r));
+    } catch {
+      return path.resolve(r);
+    }
+  });
+  const root = roots.find((r) => resolved === r || resolved.startsWith(r + path.sep));
+  if (!root) return false;
+  const first = path.relative(root, resolved).split(path.sep)[0] ?? "";
+  return !YT_PROTECTED_DIRS.has(first.toLowerCase());
+}
+
+function validateAgentBrowser(rest: string[], deps: ExecPluginDeps): ExecValidateResult {
+  if (rest.length === 0) return { error: "refused: agent-browser expects a subcommand after --cdp <port>" };
+  if (rest.length > AB_ARGS_MAX) return { error: "refused: agent-browser call has too many arguments" };
+  const positionals: string[] = [];
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    // the ONLY flags this entry accepts; --session/-d/-s take a value, everything else is bare
+    if (a === "--session" || a === "--json" || a === "-i" || a === "-u" || a === "-c" || a === "-d" || a === "-s") {
+      if (a === "--session" || a === "-d" || a === "-s") {
+        const v = rest[++i];
+        const re = a === "--session" ? AB_SESSION_RE : a === "-d" ? AB_INT_RE : AB_SELECTOR_RE;
+        if (v === undefined || !re.test(v)) return { error: `refused: agent-browser ${a} value is not allowed` };
+      }
+      continue;
+    }
+    if (a.startsWith("--")) return { error: `refused: agent-browser flag ${a.slice(0, 48)} is not allowlisted` };
+    if (a.length > AB_ARG_MAX) return { error: "refused: agent-browser argument is too long" };
+    positionals.push(a);
+  }
+  const [sub, ...subPos] = positionals;
+  const shape = AB_SUBCOMMANDS[sub];
+  if (!shape) {
+    return { error: `refused: agent-browser "${sub.slice(0, 48)}" is not allowlisted — only the posting loop (open, click, type, fill, snapshot, get, is, wait, screenshot, tab, ...) is` };
+  }
+  if (subPos.length < shape.min || subPos.length > shape.max) {
+    return { error: `refused: agent-browser ${sub} expects ${shape.min === shape.max ? shape.min : `${shape.min}-${shape.max}`} argument(s)` };
+  }
+  const bad = shape.check?.(subPos);
+  if (bad) return { error: `refused: agent-browser ${sub} ${bad}` };
+  if (sub === "screenshot" && subPos.length === 1 && !abScreenshotPathOk(subPos[0], deps)) {
+    return { error: "refused: agent-browser screenshot path must stay under the agent's workspace or agent dir" };
+  }
+  return { args: rest };
+}
+
+/**
  * Vetted allowlist for the "exec" capability. Deliberately narrow:
  * - binaries are resolved at call time and the resolved path must match the entry (no PATH hijack)
  * - commands run via execFile argv — NO shell, so pipes/redirections/substitutions are inert
@@ -300,6 +431,11 @@ export const DEFAULT_EXEC_ALLOWLIST: ExecAllowEntry[] = [
   // point; freedom inside the remote command is inherent to ssh and bounded only by the destination pin.
   { bin: "ssh", pin: ["pibot-mini"] },
   { bin: "ssh", pin: ["pibot-mini-alt"] },
+  // agent-browser against the dedicated browser-mate posting Chrome (X profile, port 9240).
+  // `--cdp 9240` is a mandatory prefix (pin) and validateAgentBrowser curates the posting-loop
+  // command set: no eval/upload/download/cookies/chat/batch/network/auth/dashboard; screenshot
+  // paths stay inside the agent's workspace or agent dir. See browser-mate skill (loopback only).
+  { bin: "agent-browser", pin: ["--cdp", "9240"], validate: validateAgentBrowser },
 ];
 
 

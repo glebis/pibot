@@ -1,5 +1,4 @@
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentManager } from "./agent-manager.js";
@@ -8,9 +7,10 @@ import { applyPatch, containsRiskyPattern, EvolutionEngine, extractRecentProposa
 import { EventLog } from "./events.js";
 import { JevShadowObserver, type JevShadowRecord } from "./jev-shadow.js";
 import { writeJsonAtomic } from "./util.js";
+import { testTmpDir } from "../test-temp.js";
 
 function tmpDir(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), "pibot-evo-"));
+  return testTmpDir("pibot-evo-");
 }
 
 describe("validateSkillName", () => {

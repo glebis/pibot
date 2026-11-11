@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { testTmpDir } from "../test-temp.js";
 
 const { nextActs } = vi.hoisted(() => ({ nextActs: [] as Array<null | { speak?: string; escalate?: string; note?: string; wakeup?: string; maintain?: string }> }));
 
@@ -52,7 +53,7 @@ import type { HeartbeatHost } from "./heartbeat.js";
 import * as PiAgent from "@earendil-works/pi-coding-agent";
 
 function tmpAgentDir(): string {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-hb-"));
+  const d = testTmpDir("pibot-hb-");
   fs.writeFileSync(path.join(d, "AGENTS.md"), "You are a test agent.");
   return d;
 }
@@ -597,7 +598,7 @@ describe("HeartbeatEngine backoff", () => {
     });
 
     it("handles empty agents without crashing", () => {
-      const empty = fs.mkdtempSync(path.join(path.dirname(dir), "pibot-empty-"));
+      const empty = testTmpDir("pibot-empty-");
       try {
         const panel = buildMaintenancePanel(empty);
         expect(panel).toContain("(missing)");
@@ -683,7 +684,7 @@ describe("HeartbeatEngine backoff", () => {
 
 describe("nudge-rating governor", () => {
   it("up resets backoff; down increments it and schedules a longer wakeup", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-nudge-"));
+    const dir = testTmpDir("pibot-nudge-");
     const agent = makeAgent(dir);
     const { engine, host } = makeEngine(agent, dir);
     (host.deliverToAgent as ReturnType<typeof vi.fn>).mockResolvedValue(true);

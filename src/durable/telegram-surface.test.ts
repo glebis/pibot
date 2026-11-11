@@ -1,9 +1,9 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { attachTelegramSurface, type SatelliteLike } from "./telegram-surface.js";
 import type { ReplyContext, Transport, PushOptions } from "../core/types.js";
+import { testTmpDir } from "../test-temp.js";
 
 class FakeTransport implements Transport {
   readonly name = "telegram";
@@ -81,7 +81,7 @@ describe("telegram surface for the durable satellite", () => {
   });
 
   describe("durable outbox", () => {
-    const tmpOutbox = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), "tg-outbox-")), "outbox.json");
+    const tmpOutbox = () => path.join(testTmpDir("tg-outbox-"), "outbox.json");
     const readOutbox = (p: string) => JSON.parse(fs.readFileSync(p, "utf8")).entries as Record<string, any>;
     const seed = (p: string, entries: Record<string, unknown>) =>
       fs.writeFileSync(p, JSON.stringify({ version: 1, entries }), { mode: 0o600 });

@@ -1,8 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { UrgentCallEscalation, type CallDecision, type CallPolicy, type CallConsent, type CallDispatchResult, type CallDispatchInput, type EscalationDependencies } from './escalation.js';
+import { testTmpDir } from '../test-temp.js';
 
 function fixture(result:CallDispatchResult={status:'accepted',providerCallId:'call-1'}) {
   let now=Date.parse('2026-10-14T10:00:00Z');
@@ -12,7 +11,7 @@ function fixture(result:CallDispatchResult={status:'accepted',providerCallId:'ca
   const dispatcher={dispatch:vi.fn(async(_input:CallDispatchInput)=>result)};
   const authority={check:vi.fn(async()=>({allowed:true,checkedAt:now,consent}))};
   const sourceAuthority={check:vi.fn(async(d:CallDecision)=>({verified:true,checkedAt:now,expiresAt:now+30000,sourceContractId:d.sourceContractId,ownerId:d.ownerId,decisionId:d.id,questionVersion:d.questionVersion,revision:'rev-1',actionable:true,urgent:true,usefulUntil:d.deadline}))};
-  const deps:EscalationDependencies={databasePath:join(mkdtempSync(join(tmpdir(),'call-gate-')),'calls.sqlite'),policy,decisions:()=>decisions,dispatcher,authority,sourceAuthority,clock:()=>now};
+  const deps:EscalationDependencies={databasePath:join(testTmpDir('call-gate-'),'calls.sqlite'),policy,decisions:()=>decisions,dispatcher,authority,sourceAuthority,clock:()=>now};
   return {deps,policy,consent,dispatcher,authority,sourceAuthority,get decisions(){return decisions;},set decisions(v){decisions=v;},advance:(ms:number)=>{now+=ms;},setNow:(value:number)=>{now=value;},now:()=>now};
 }
 

@@ -1,9 +1,9 @@
 import { describe,it,expect,vi } from 'vitest';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import { CoordinatorRuntime,loadCoordinatorConfig,type CoordinatorConfig } from './runtime.js';
-const dir=()=>fs.mkdtempSync(path.join(os.tmpdir(),'coordinator-runtime-'));
+import { testTmpDir } from '../test-temp.js';
+const dir=()=>testTmpDir('coordinator-runtime-');
 const config=(dataDir:string):CoordinatorConfig=>({ownerId:'owner',coordinatorId:'primary',mandateId:'grant',botId:'123',chatId:'456',userId:'456',socketPath:'/tmp/private/bridge.sock',tokenFile:'/tmp/private/token',dataDir});
 const deps=()=>({authority:{check:vi.fn(async()=>({schemaVersion:1 as const,allowed:false,reason:'test',checkedAt:Date.now(),mandate:null}))},sender:{send:vi.fn(async()=>({status:'accepted' as const,messageId:'7'}))}});
 describe('coordinator runtime',()=>{

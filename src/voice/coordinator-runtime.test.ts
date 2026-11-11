@@ -1,9 +1,8 @@
-import { mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
 import { describe, expect, it, vi } from 'vitest';
 import { VoiceCoordinatorRuntime, localPhoneUsage, localPhoneDispatcher, type CoordinatorVoiceSnapshot, type VoiceCoordinatorOptions } from './coordinator-runtime.js';
 import type { CallConsent, CallDispatchInput, CallPolicy } from './escalation.js';
+import { testTmpDir } from '../test-temp.js';
 function fixture(){
  let now=Date.parse('2026-10-14T12:00:00Z');
  const policy:CallPolicy={enabled:true,ownerId:'owner',agentId:'agent',canonicalChatId:'telegram:42',recipientRef:'owner-phone',currency:'EUR',maxExposureMinor:100,maxSpendMinor:200};
@@ -11,7 +10,7 @@ function fixture(){
  const snapshot:CoordinatorVoiceSnapshot={paused:false,decisions:[{id:'decision',questionVersion:1,sourceContractId:'contract',ownerId:'owner',urgent:true,state:'open',attention:'pending',deadline:now+3600000,recipient:{botId:'123',chatId:'42',userId:'42'}}],attempts:[{decisionId:'decision',questionVersion:1,status:'accepted',dispatchedAt:now-130000,acceptedAt:now-130000}]};
  const http=vi.fn(async(_url:unknown,init?:RequestInit)=>{const body=JSON.parse(String(init?.body));return new Response(JSON.stringify({attemptId:body.attemptId,state:'accepted',providerCallId:'CA'+'a'.repeat(32)}));});
  const authority={check:vi.fn(async()=>({allowed:true,checkedAt:now,consent}))};
- const opts:VoiceCoordinatorOptions={coordinator:{inspect:()=>snapshot},databasePath:join(mkdtempSync(join(tmpdir(),'voice-coordinator-')),'calls.sqlite'),policy,authority,sourceAuthority:{async check(d){return {verified:true,checkedAt:now,expiresAt:now+30000,sourceContractId:d.sourceContractId,ownerId:d.ownerId,decisionId:d.id,questionVersion:d.questionVersion,revision:'r1',actionable:true,urgent:true,usefulUntil:d.deadline};}},phoneURL:'http://127.0.0.1:8793',phoneToken:'a'.repeat(64),fetch:http as typeof fetch,clock:()=>now};
+ const opts:VoiceCoordinatorOptions={coordinator:{inspect:()=>snapshot},databasePath:join(testTmpDir('voice-coordinator-'),'calls.sqlite'),policy,authority,sourceAuthority:{async check(d){return {verified:true,checkedAt:now,expiresAt:now+30000,sourceContractId:d.sourceContractId,ownerId:d.ownerId,decisionId:d.id,questionVersion:d.questionVersion,revision:'r1',actionable:true,urgent:true,usefulUntil:d.deadline};}},phoneURL:'http://127.0.0.1:8793',phoneToken:'a'.repeat(64),fetch:http as typeof fetch,clock:()=>now};
  return {opts,snapshot,http,authority,get now(){return now;},advance:(ms:number)=>{now+=ms;}};
 }
 describe('voice coordinator adapter',()=>{

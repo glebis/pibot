@@ -1,13 +1,13 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createVoiceBridge, readVoiceToken } from './agent-bridge.js';
+import { testTmpDir } from '../test-temp.js';
 const token='a'.repeat(64);
 const model={provider:'test',id:'model'} as any;
 const answer={role:'assistant',content:[{type:'text',text:'Hello.'}],stopReason:'stop',timestamp:1} as any;
 function setup(extra: Record<string,unknown>={}) {
- const dir=fs.mkdtempSync(path.join(os.tmpdir(),'voice-bridge-')); fs.mkdirSync(path.join(dir,'coach'));
+ const dir=testTmpDir('voice-bridge-'); fs.mkdirSync(path.join(dir,'coach'));
  fs.writeFileSync(path.join(dir,'coach/agent.json'),JSON.stringify({name:'Coach',model:'test/model',providers:['test']}));
  fs.writeFileSync(path.join(dir,'coach/AGENTS.md'),'You are a friendly coach.');
  const runtime={completeSimple:vi.fn(async()=>answer),hasConfiguredAuth:vi.fn(()=>true)};

@@ -1,8 +1,8 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { VoiceOwnerCommands, httpPhoneControl, type PhoneControl } from './owner-commands.js';
+import { testTmpDir } from '../test-temp.js';
 
 const CK = 'telegram:100000001';
 const binding = { agentId: 'assistant', chatKey: CK };
@@ -11,7 +11,7 @@ const okReceipt = (a: { attemptId: string }) => ({ attemptId: a.attemptId, state
 function phone(dispatch?: PhoneControl['dispatch'], bindings = [binding]): PhoneControl {
   return { bindings: () => bindings, ...(dispatch ? { dispatch } : {}) };
 }
-const tmpUrlFile = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'voice-owner-')), 'test-launch.url');
+const tmpUrlFile = () => path.join(testTmpDir('voice-owner-'), 'test-launch.url');
 
 describe('VoiceOwnerCommands /call', () => {
   it('reports why a call is unavailable', () => {

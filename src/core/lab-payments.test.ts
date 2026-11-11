@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import { LabPayments } from './lab-payments.js';
 import type { Transport } from './types.js';
+import { testTmpDir } from '../test-temp.js';
 
 describe('local Stripe payment reconciliation', () => {
   let root: string; let payments: LabPayments; let transport: Transport; let api: ReturnType<typeof vi.fn>;
@@ -17,7 +17,7 @@ describe('local Stripe payment reconciliation', () => {
   afterEach(() => vi.restoreAllMocks());
   beforeEach(() => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'lab-payments-'))); fs.chmodSync(root, 0o700);
+    root = fs.realpathSync(testTmpDir('lab-payments-')); fs.chmodSync(root, 0o700);
     config = { enabled: true, groupInviteUrl: 'https://t.me/+testInvite', links: [{ tier: 'standard', label: 'Стандартный', url: 'https://buy.stripe.com/testStandard', paymentLinkId: 'plink_standard', productId: 'prod_standard' }], offers: { KRAFT: { code: 'KRAFT' } } };
     write('payments.json', config); sessions = [];
     items = { data: [{ quantity: 1, price: { product: { id: 'prod_standard', metadata: { cohort_site: 'goal-driven-ai-01' } } } }], has_more: false };

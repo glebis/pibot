@@ -1,5 +1,4 @@
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
@@ -12,6 +11,7 @@ import type { Config } from "../config.js";
 import type { ModelCascade } from "./cascade.js";
 import type { PushOptions, ReplyContext, Schedule, Transport, IncomingMedia, DeliveryReceipt } from "./types.js";
 import { OWNER_CHAT_ID, ownerChatKey } from "../test-fixtures.js";
+import { testTmpDir } from "../test-temp.js";
 import { transcriptionPolicyMarker } from "./transcription-policy.js";
 import type { CommsHooks } from "../plugins/agent-comms-plugin.js";
 import { TaskDeadlineError } from "../durable/task-ledger.js";
@@ -207,7 +207,9 @@ function fakeAgentManager(promptSpy = vi.fn()) {
 }
 
 export function makeBot(evolution?: unknown, configPatch?: Partial<Config>) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-bot-"));
+  // registered with test-temp: every makeBot() dir is removed after its test, so a
+  // full suite run cannot leave thousands of pibot-bot-* orphans in the system temp dir
+  const dir = testTmpDir("pibot-bot-");
   const config: Config = {
     transport: "cli",
     dataDir: dir,
@@ -386,7 +388,7 @@ describe("PiBot commands", () => {
   });
 
   it("/model lists candidates, switches via tap and typed spec, and auto resets", async () => {
-    const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-model-"));
+    const agentDir = testTmpDir("pibot-model-");
     const manifestPath = path.join(agentDir, "agent.json");
     (t.agents.getAgent as ReturnType<typeof vi.fn>).mockImplementation((id: string) => {
       if (id !== "assistant") return undefined;
@@ -455,7 +457,7 @@ describe("PiBot commands", () => {
   });
 
   it("/model surfaces permitted models past the cascade walk and switches to them", async () => {
-    const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-model-past-walk-"));
+    const agentDir = testTmpDir("pibot-model-past-walk-");
     const manifestPath = path.join(agentDir, "agent.json");
     (t.agents.getAgent as ReturnType<typeof vi.fn>).mockImplementation((id: string) => {
       if (id !== "assistant") return undefined;
@@ -3679,7 +3681,7 @@ describe("/goal execution-method preflight (bd pibot-0xpf.1)", () => {
     // NO injected probe: production goalMethodProbe() runs. A real `cmd` on PATH is "installed", but
     // this agent holds no exec/herdr/bash route (DEFAULT_EXEC_ALLOWLIST has no cmd; HERDR_AGENTS
     // excludes it), so the honest preflight blocks it rather than spending a turn.
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-goalpath-"));
+    const dir = testTmpDir("pibot-goalpath-");
     fs.writeFileSync(path.join(dir, "cmd"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     const prevPath = process.env.PATH;
     process.env.PATH = `${dir}${path.delimiter}${prevPath ?? ""}`;
@@ -3709,7 +3711,7 @@ describe("/goal execution-method preflight (bd pibot-0xpf.1)", () => {
     t.promptSpy.mockImplementation(async () => {
       t.emitSessionEvent({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "ok" }] }] });
     });
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-goalpath-"));
+    const dir = testTmpDir("pibot-goalpath-");
     fs.writeFileSync(path.join(dir, "pytest"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     const prevPath = process.env.PATH;
     process.env.PATH = `${dir}${path.delimiter}${prevPath ?? ""}`;
@@ -3833,7 +3835,7 @@ describe("heartbeat relative-date correction (bd pibot-wr9m)", () => {
 describe("guarded manifest writes (bd pibot-4wq1)", () => {
   it("/model writes only the model field, preserving unrelated manifest fields", async () => {
     const t = makeBot();
-    const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-model-preserve-"));
+    const agentDir = testTmpDir("pibot-model-preserve-");
     const manifestPath = path.join(agentDir, "agent.json");
     fs.writeFileSync(manifestPath, JSON.stringify({ name: "assistant", description: "d", capabilities: ["speech", "tasks", "commitments"], telegram: { token: "secret" } }));
     (t.agents.getAgent as ReturnType<typeof vi.fn>).mockImplementation((id: string) =>
@@ -4132,7 +4134,7 @@ describe("host artifact readback validation (bd pibot-0xpf.5 review)", () => {
 
   it("attests a real file by existence when no original hash is declared", async () => {
     const t = makeBot();
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "readback-"));
+    const dir = testTmpDir("readback-");
     try {
       const file = path.join(dir, "note.md");
       fs.writeFileSync(file, "# restored\n");
@@ -4144,7 +4146,7 @@ describe("host artifact readback validation (bd pibot-0xpf.5 review)", () => {
 
   it("labels a hash mismatch as a reconstruction, not a byte-exact restore", async () => {
     const t = makeBot();
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "readback-"));
+    const dir = testTmpDir("readback-");
     try {
       const file = path.join(dir, "note.md");
       fs.writeFileSync(file, "rebuilt from the transcript\n");
@@ -4155,7 +4157,7 @@ describe("host artifact readback validation (bd pibot-0xpf.5 review)", () => {
 
   it("returns no artifact receipt for a missing file, a relative path, or a path outside the declared scope", async () => {
     const t = makeBot();
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "readback-"));
+    const dir = testTmpDir("readback-");
     try {
       expect(await runWithResult(t, { expectedArtifactPath: path.join(dir, "missing.md") })).toBe("restored");
       expect(await runWithResult(t, { expectedArtifactPath: "relative/note.md" })).toBe("restored");
@@ -4169,7 +4171,7 @@ describe("host artifact readback validation (bd pibot-0xpf.5 review)", () => {
 
   it("refuses to follow a symlink or read an oversized deliverable", async () => {
     const t = makeBot();
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "readback-"));
+    const dir = testTmpDir("readback-");
     try {
       const real = path.join(dir, "real.md");
       fs.writeFileSync(real, "# real\n");
@@ -4185,8 +4187,8 @@ describe("host artifact readback validation (bd pibot-0xpf.5 review)", () => {
 
   it("rejects an intermediate symlink that escapes the declared scope", async () => {
     const t = makeBot();
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "readback-"));
-    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "readback-outside-"));
+    const dir = testTmpDir("readback-");
+    const outside = testTmpDir("readback-outside-");
     try {
       fs.writeFileSync(path.join(outside, "secret.md"), "# secret\n");
       fs.symlinkSync(outside, path.join(dir, "link"), "dir");

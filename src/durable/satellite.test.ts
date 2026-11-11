@@ -1,17 +1,17 @@
 import { describe, expect, it } from "vitest";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall, type AssistantMessage } from "@earendil-works/pi-ai";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { openSatellite } from "./satellite.js";
+import { testTmpDir } from "../test-temp.js";
 
 type FauxSteps = Parameters<ReturnType<typeof fauxProvider>["setResponses"]>[0];
 
 function scriptedSatellite(steps: FauxSteps, dir?: { storage: string; workspace: string }) {
   const faux = fauxProvider();
   faux.setResponses([...steps]);
-  const workspace = dir?.workspace ?? fs.mkdtempSync(path.join(os.tmpdir(), "pibot-durable-ws-"));
+  const workspace = dir?.workspace ?? testTmpDir("pibot-durable-ws-");
   const sat = openSatellite({
     provider: faux.provider,
     workspaceDir: workspace,
@@ -38,7 +38,7 @@ describe("durable satellite (pi-durable harness prototype)", () => {
   });
 
   it("runs a registered tool through the harness before the final answer", async () => {
-    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-durable-ws-"));
+    const workspace = testTmpDir("pibot-durable-ws-");
     fs.writeFileSync(path.join(workspace, "material-a.txt"), "alpha", { mode: 0o600 });
     fs.writeFileSync(path.join(workspace, "material-b.txt"), "beta", { mode: 0o600 });
     const { sat } = scriptedSatellite([
@@ -52,7 +52,7 @@ describe("durable satellite (pi-durable harness prototype)", () => {
   });
 
   it("survives an abandoned process: reopen the storage, resume, and the same requestId returns the original submission exactly once", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-durable-crash-"));
+    const dir = testTmpDir("pibot-durable-crash-");
     const storageDir = path.join(dir, "storage");
     fs.mkdirSync(storageDir, { recursive: true });
     const workspace = path.join(dir, "workspace");
@@ -107,7 +107,7 @@ describe("durable satellite (pi-durable harness prototype)", () => {
   });
 
   it("calls harness.resume() on open, so interrupted work restarts without a new ask", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-durable-resume-"));
+    const dir = testTmpDir("pibot-durable-resume-");
     const storageDir = path.join(dir, "storage");
     fs.mkdirSync(storageDir, { recursive: true });
     const workspace = path.join(dir, "workspace");

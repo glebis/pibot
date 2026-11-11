@@ -1,10 +1,10 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { BlockedError, MAX_ACTIVE_PER_AGENT, openTaskLedger, TaskDeadlineError, taskDecisionKey, type TaskLedger, type TaskDecision, type TaskRun, type TaskRunner, type TaskRunResult, ownerReport } from "./task-ledger.js";
 import { formatDelegateEvidence } from "../core/task-reconcile.js";
+import { testTmpDir } from "../test-temp.js";
 
 const input = { agentId: "coach", chatKey: "telegram:42", title: "Draft the weekly note", instructions: "Write it." };
 
@@ -111,7 +111,7 @@ describe("durable task ledger", () => {
   });
 
   it("resumes after a crash with one more attempt that knows it was interrupted", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "task-ledger-"));
+    const dir = testTmpDir("task-ledger-");
     const first = runner(untilAborted);
     let ledger = await openTaskLedger({ runner: first.r, storageDir: dir });
     const t = await ledger.start(input);
@@ -755,7 +755,7 @@ describe("recovery decision + verified artifact (bd pibot-0xpf.5)", () => {
   const hash = (b: Buffer) => createHash("sha256").update(b).digest("hex");
 
   it("persists an owner decision and reuses it on a resumed attempt after a restart", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "task-decision-"));
+    const dir = testTmpDir("task-decision-");
     const first = runner(untilAborted);
     let ledger = await openTaskLedger({ runner: first.r, storageDir: dir });
     const t = await ledger.start(input);
@@ -776,7 +776,7 @@ describe("recovery decision + verified artifact (bd pibot-0xpf.5)", () => {
   });
 
   it("keeps two distinct approvals separate and replays only the SAME decision after a restart", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "task-decisions-"));
+    const dir = testTmpDir("task-decisions-");
     const first = runner(untilAborted);
     let ledger = await openTaskLedger({ runner: first.r, storageDir: dir });
     const t = await ledger.start(input);
@@ -839,7 +839,7 @@ describe("recovery decision + verified artifact (bd pibot-0xpf.5)", () => {
   });
 
   it("permits done only with a host artifact readback receipt", async () => {
-    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "task-artifact-")), "note.md");
+    const file = path.join(testTmpDir("task-artifact-"), "note.md");
     const bytes = Buffer.from("# restored\n");
     fs.writeFileSync(file, bytes);
     const { r } = runner(async () => ({ text: "restored", artifact: { path: file, bytes: bytes.length, sha256: hash(bytes), evidence: "readback", verification: "existence" } }));
@@ -853,7 +853,7 @@ describe("recovery decision + verified artifact (bd pibot-0xpf.5)", () => {
   });
 
   it("records the byte-exact verification only when the declared original hash matches", async () => {
-    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "task-artifact-exact-")), "note.md");
+    const file = path.join(testTmpDir("task-artifact-exact-"), "note.md");
     const bytes = Buffer.from("# restored exactly\n");
     fs.writeFileSync(file, bytes);
     const digest = hash(bytes);

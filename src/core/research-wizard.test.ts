@@ -1,14 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { ResearchWizard, type WizardQuestion } from "./research-intake.js";
 import { IntakeStore } from "./research-intake.js";
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
+import { testTmpDir } from "../test-temp.js";
 
 const CHAT = { transport: "telegram", chatId: "42" };
 
 function tmpDir(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), "pibot-wiz-"));
+  return testTmpDir("pibot-wiz-");
 }
 
 type AskCall = { chat: unknown; spec: { text: string; options: string[]; poll?: boolean } };

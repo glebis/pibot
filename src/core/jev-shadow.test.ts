@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import {
   buildJevShadowInput,
@@ -16,6 +15,7 @@ import {
   type JevShadowSnapshot,
 } from "./jev-shadow.js";
 import type { evaluateJev } from "./jev-evaluator.js";
+import { testTmpDir } from "../test-temp.js";
 
 const OPEN: JevShadowPermission = { enabled: true, dataScope: "synthetic", providers: ["typesafe-ai"] };
 
@@ -331,7 +331,7 @@ describe("dry run: the whole pipeline without the wire", () => {
   });
 
   it("writes a bounded, private, metadata-only file store", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jev-shadow-"));
+    const dir = testTmpDir("jev-shadow-");
     const file = path.join(dir, "jev-shadow.json");
     const store = new JevShadowFileStore(file, 3);
     for (let i = 0; i < 5; i++) store.record({ ...sampleRecord(), probeId: `p${i}` });

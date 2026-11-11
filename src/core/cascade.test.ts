@@ -407,7 +407,7 @@ describe("credit-exhaustion classification", () => {
 describe("provider credit holds", () => {
   function creditCascade() {
     return new ModelCascade({
-      statePath: path.join(os.tmpdir(), `pibot-cascade-${Math.random()}.json`),
+      statePath: path.join(makeTempDir(), `pibot-cascade-state.json`),
       modelRuntime: {
         getModels: () => [
           { provider: "anthropic", id: "claude" },

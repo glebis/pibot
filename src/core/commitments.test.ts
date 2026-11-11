@@ -1,5 +1,3 @@
-import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
@@ -8,13 +6,14 @@ import { EventLog } from "./events.js";
 import { Scheduler } from "./scheduler.js";
 import { ProactiveStore, parseCommitDue } from "./proactive-store.js";
 import { CommitmentEngine, precheckAt, commitmentCard, nudgeCard } from "./commitments.js";
+import { testTmpDir } from "../test-temp.js";
 import type { Card, Schedule } from "./types.js";
 import type { Commitment } from "./proactive-store.js";
 
 const DAY = 86_400e3;
 
 function tmpDir(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), "pibot-cm-"));
+  return testTmpDir("pibot-cm-");
 }
 
 interface Harness {

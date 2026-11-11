@@ -1,11 +1,9 @@
 import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import {describe,it,expect,vi,afterEach} from 'vitest';
 import {createVoiceEscalationRuntime,loadEscalationConfig,type EscalationConfig} from './escalation-runtime.js';
-const roots:string[]=[];
+import {testTmpDir} from '../test-temp.js';
 function fixture(){
- const root=fs.mkdtempSync(path.join(os.tmpdir(),'voice-boot-'));roots.push(root);fs.chmodSync(root,0o700);
+ const root=testTmpDir('voice-boot-');fs.chmodSync(root,0o700);
  const c:EscalationConfig={ownerId:'owner',coordinatorId:'coord',mandateId:'call-consent',agentId:'agent',canonicalChatId:'telegram:123',recipientRef:'owner-phone',botId:'456',chatId:'123',userId:'123',socketPath:root+'/authority.sock',tokenFile:root+'/token',secretsFile:root+'/secret.enc.json',databasePath:root+'/calls.sqlite',policy:{currency:'EUR',maxExposureMinor:50,maxSpendMinor:150,maxCallsPerDay:3,cooldownMs:1_800_000,messageGraceMs:120_000,maxDurationSeconds:180,quietHours:{startMinute:1320,endMinute:480,timeZone:'Europe/Berlin'}}};
  fs.writeFileSync(c.secretsFile,'{"encrypted":true}',{mode:0o600});
  const file=root+'/config.json';const write=()=>fs.writeFileSync(file,JSON.stringify(c),{mode:0o600});write();

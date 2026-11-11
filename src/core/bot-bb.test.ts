@@ -1,10 +1,9 @@
-import {mkdtempSync,readdirSync} from 'node:fs';
-import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {readdirSync} from 'node:fs';
 import {describe,expect,it,vi} from 'vitest';
 import {PiBot} from './bot.js';
+import {testTmpDir} from '../test-temp.js';
 function harness(){
- const dir=mkdtempSync(join(tmpdir(),'pibot-bb-bot-')),listeners:Array<(e:unknown)=>void>=[];
+ const dir=testTmpDir('pibot-bb-bot-'),listeners:Array<(e:unknown)=>void>=[];
  let tools=['read','bash'];
  const session={model:{input:['text','image']},isStreaming:false,getActiveToolNames:()=>[...tools],setActiveToolsByName:vi.fn((next:string[])=>{tools=[...next]}),subscribe:vi.fn((cb:(e:unknown)=>void)=>{listeners.push(cb)}),prompt:vi.fn(async(_text:string,_options?:unknown)=>{listeners.forEach(cb=>cb({type:'agent_end',messages:[{role:'assistant',content:[{type:'text',text:'BB answer'}],stopReason:'stop'}]}))})};
  const agents={isSessionStale:vi.fn(()=>false),getAgent:vi.fn((id:string)=>['helper','other'].includes(id)?{id,manifest:{name:id}}:undefined),getOrCreateSession:vi.fn(async()=>session)};

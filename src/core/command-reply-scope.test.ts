@@ -1,11 +1,9 @@
-import {mkdtempSync} from 'node:fs';
-import {tmpdir} from 'node:os';
-import {join} from 'node:path';
 import {describe,expect,it,vi} from 'vitest';
 import type {PushOptions,Transport} from './types.js';
 import {commandReplyScope} from './command-reply-scope.js';
 import {PiBot} from './bot.js';
 import {DeliveryLedger} from './delivery-ledger.js';
+import { testTmpDir } from '../test-temp.js';
 
 class PrivateTransport implements Transport {
  readonly name='telegram';
@@ -41,7 +39,7 @@ describe('incoming command reply identity',()=>{
 });
 
 describe('bot command ingress',()=>{
- function bot(){const dir=mkdtempSync(join(tmpdir(),'pibot-command-scope-')),t=new PrivateTransport();const b=new PiBot({config:{dataDir:dir,allowedChats:['42'],defaultAgentId:'helper'},transports:[t],agents:{getAgent:()=>({id:'helper',manifest:{name:'helper'}}),defaultAgentId:()=> 'helper'},scheduler:{snoozeState:()=>undefined,list:()=>[]},heartbeat:{},events:{log:vi.fn()},secrets:{get:()=>({})}} as never);return {b,t};}
+ function bot(){const dir=testTmpDir('pibot-command-scope-'),t=new PrivateTransport();const b=new PiBot({config:{dataDir:dir,allowedChats:['42'],defaultAgentId:'helper'},transports:[t],agents:{getAgent:()=>({id:'helper',manifest:{name:'helper'}}),defaultAgentId:()=> 'helper'},scheduler:{snoozeState:()=>undefined,list:()=>[]},heartbeat:{},events:{log:vi.fn()},secrets:{get:()=>({})}} as never);return {b,t};}
  it('threads slash-message IDs into generic unknown replies',async()=>{const {b,t}=bot();await b.handleIncoming(t,'42','/not_a_command',undefined,301);await b.handleIncoming(t,'42','/not_a_command',undefined,302);expect(t.sent.map(s=>s.opts.dedupeKey)).toEqual(['command:telegram:42:301:0','command:telegram:42:302:0']);expect(t.sent[0].opts.text).toBe(t.sent[1].opts.text);});
  it('covers direct special command branches before the shared command dispatcher',async()=>{const {b,t}=bot();await b.handleIncoming(t,'42','/minimal',undefined,401);await b.handleIncoming(t,'42','/minimal',undefined,402);expect(t.sent.map(s=>s.opts.dedupeKey)).toEqual(['command:telegram:42:401:0','command:telegram:42:402:0']);expect(t.sent[0].opts.text).toBe(t.sent[1].opts.text);});
  it('threads quick-action message IDs into the same command scope',async()=>{const {b,t}=bot();await b.handleIncoming(t,'42','📋 status',undefined,501);expect(t.sent[0].opts.dedupeKey).toBe('command:telegram:42:501:0');});

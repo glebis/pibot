@@ -1,10 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { LabCompanion, labMenu, labContactLinks } from './lab-companion.js';
 import type { Transport } from './types.js';
+import { testTmpDir } from '../test-temp.js';
 
 describe('private lab companion', () => {
   let root: string; let lab: LabCompanion; let t: Transport;
@@ -21,7 +21,7 @@ describe('private lab companion', () => {
   }
   beforeEach(() => {
     vi.unstubAllGlobals();
-    root = fs.mkdtempSync(path.join(os.tmpdir(), 'lab-companion-')); lab = new LabCompanion(root);
+    root = testTmpDir('lab-companion-'); lab = new LabCompanion(root);
     t = { name: 'telegram:lab', boundAgentId: 'lab', push: vi.fn().mockResolvedValue(undefined) } as unknown as Transport;
     profiles(); write('alice.md', 'Alice only'); write('bob.md', 'Bob only');
     write('participants/alice/homework.md', 'Alice homework');

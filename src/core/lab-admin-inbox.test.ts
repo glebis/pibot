@@ -6,13 +6,14 @@ import { createHash } from 'node:crypto';
 import { LabAdminInbox } from './lab-admin-inbox.js';
 import { LabCompanion } from './lab-companion.js';
 import type { Transport } from './types.js';
+import { testTmpDir } from '../test-temp.js';
 
 describe('private lab admin inbox', () => {
   let root: string; let inbox: LabAdminInbox; let transport: Transport;
   const write = (relative: string, value: unknown) => { const file = path.join(root, relative); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value)); };
   const hash = (text: string) => createHash('sha256').update(text).digest('hex');
   beforeEach(() => {
-    root = fs.mkdtempSync(path.join(os.tmpdir(), 'lab-admin-inbox-'));
+    root = testTmpDir('lab-admin-inbox-');
     write('participants.json', { owner_telegram_user_id: 99, participants: [
       { key: 'alice', display_name: 'Alice', identity_status: 'confirmed', telegram_user_id: 42 },
       { key: 'bob', display_name: 'Bob', identity_status: 'confirmed', telegram_user_id: 43 },

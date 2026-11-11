@@ -1,13 +1,11 @@
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CHALLENGE_TTL_MS, SESSION_TTL_MS, WebAuthStore } from "./web-auth.js";
+import { testTmpDir } from "./test-temp.js";
 
 describe("WebAuthStore lifetimes", () => {
   afterEach(() => vi.useRealTimers());
 
-  const store = () => new WebAuthStore(fs.mkdtempSync(path.join(os.tmpdir(), "web-auth-")), { rpId: "localhost", rpName: "t" });
+  const store = () => new WebAuthStore(testTmpDir("web-auth-"), { rpId: "localhost", rpName: "t" });
 
   it("uses a 5 minute challenge and a 12 hour session", () => {
     expect(CHALLENGE_TTL_MS).toBe(300_000);

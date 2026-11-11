@@ -1,10 +1,10 @@
-import {mkdtempSync,readFileSync,statSync,writeFileSync} from 'node:fs';
-import {tmpdir} from 'node:os';
+import {readFileSync,statSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {describe,expect,it,vi} from 'vitest';
 import {BbRequestReceipts,BbTransport} from './bb.js';
+import {testTmpDir} from '../test-temp.js';
 const input={agentId:'helper',chatKey:'bb:helper:owner',text:'hello',requestId:'req1',allowTools:false};
-function journal(){return join(mkdtempSync(join(tmpdir(),'pibot-bb-')),'receipts.json');}
+function journal(){return join(testTmpDir('pibot-bb-'),'receipts.json');}
 describe('BB request receipts',()=>{
  it('runs a duplicate only once and persists its exact bounded reply privately',async()=>{const file=journal(),r=new BbRequestReceipts(file);let done!:(x:{text:string})=>void;const run=vi.fn(()=>new Promise<{text:string}>(resolve=>{done=resolve}));const a=r.send(input,run),b=r.send(input,run);await Promise.resolve();expect(run).toHaveBeenCalledTimes(1);done({text:'answer'});expect(await a).toEqual(await b);expect(await new BbRequestReceipts(file).send(input,run)).toEqual({text:'answer'});expect(run).toHaveBeenCalledTimes(1);expect(statSync(file).mode&0o777).toBe(0o600);});
  it('refuses mismatched payloads and uncertain requests after a process restart',async()=>{const file=journal(),r=new BbRequestReceipts(file);const run=vi.fn(async()=>{throw new Error('uncertain')});await expect(r.send(input,run)).rejects.toThrow('uncertain');await expect(new BbRequestReceipts(file).send(input,run)).rejects.toMatchObject({status:409});await expect(r.send({...input,text:'different'},run)).rejects.toMatchObject({status:409});expect(run).toHaveBeenCalledTimes(1);});
