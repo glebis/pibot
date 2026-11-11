@@ -1731,6 +1731,11 @@ export class PiBot implements HeartbeatHost {
     "snooze 1h": "/snooze 1h",
     "snooze until morning": "/snooze until morning",
     "wake": "/wake",
+    // the widget demo is also reachable without the slash: a voice-transcribed
+    // "widget demo" and a typed "widgetdemo" both hit the command (which itself
+    // stays gated to private owner chats)
+    "widgetdemo": "/widgetdemo",
+    "widget demo": "/widgetdemo",
   };
 
   async handleIncoming(t: Transport, chatId: string, raw: string, reply?: ReplyContext, messageId?: number): Promise<void> {
