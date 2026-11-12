@@ -1731,9 +1731,6 @@ export class PiBot implements HeartbeatHost {
     "snooze 1h": "/snooze 1h",
     "snooze until morning": "/snooze until morning",
     "wake": "/wake",
-    // the widget demo phrase matches fuzzily in routeUserTurn (punctuation-tolerant),
-    // so this table only needs the keyboard-facing variants
-    "widget demo": "/widgetdemo",
   };
 
   async handleIncoming(t: Transport, chatId: string, raw: string, reply?: ReplyContext, messageId?: number): Promise<void> {
@@ -1756,9 +1753,13 @@ export class PiBot implements HeartbeatHost {
     // quick-action keyboard buttons arrive as plain text
     const quick = PiBot.QUICK_ACTIONS[text.toLowerCase()];
     if (quick) return void (await this.handleCommand(t, chatId, quick, incomingMessageId));
-    // widget demo probe: punctuation/case-tolerant (voice transcripts vary) — the phrase must
-    // stand alone (end of message, trailing punctuation only), so ordinary widget chatter still
-    // reaches the agent; the command itself stays gated to private owner chats
+    // widget demo probe window: an owner-PRIVATE message that mentions demo in either language
+    // ("widget demo", "виджет демо", a bare "демо") routes to the probe command — groups and
+    // sub-bot chats keep normal routing, and the command re-gates everything
+    if (/^[1-9]\d*$/.test(chatId) && /(?:демо|demo)/iu.test(text)) {
+      return void (await this.handleCommand(t, chatId, "/widgetdemo", incomingMessageId));
+    }
+    // slash commands always work, even with a question pending
     if (/(?:^|[^\p{L}\p{N}])widget\s*demo[!.,?;:\s…]*$/iu.test(text)) return void (await this.handleCommand(t, chatId, "/widgetdemo", incomingMessageId));
     // slash commands always work, even with a question pending
     if (text.startsWith("/")) return void (await this.handleCommand(t, chatId, text, incomingMessageId));

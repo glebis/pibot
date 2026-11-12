@@ -1977,22 +1977,23 @@ describe("task ack confirmations", () => {
 });
 
 describe("widget demo trigger (Bot API 10.4)", () => {
-  it("routes the phrase with punctuation, spacing and slash forms to the widget command", async () => {
-    for (const phrase of ["Widget demo!", "widget demo", "WIDGET  DEMO", "/widgetdemo", "hey, widget demo."]) {
+  it("routes any demo mention in a private owner chat to the widget command, any language or form", async () => {
+    for (const phrase of ["Widget demo!", "widget demo", "WIDGET  DEMO", "/widgetdemo", "Давайте создаем еще один демо.", "демо"]) {
       const t = makeBot();
       await t.transport.say(phrase);
       expect(t.transport.pushed.some((p) => p.opts.text.includes("widget cards")), phrase).toBe(true);
     }
   });
 
-  it("ordinary widget chatter still reaches the agent instead of the command", async () => {
+  it("group and sub-bot chats keep normal routing even when they mention demo", async () => {
     const t = makeBot();
     (t.agents.getOrCreateSession as ReturnType<typeof vi.fn>).mockResolvedValue({
       agent: { state: { messages: [] } },
       prompt: vi.fn(async () => undefined),
+      subscribe: vi.fn(() => () => {}),
+      isStreaming: false,
     });
-    await t.transport.say("tell me about widget demos");
-    await t.transport.say("widget demo please");
+    await t.bot.handleIncoming(t.transport, "-1001234567890", "tell me about widget demos");
     expect(t.transport.pushed.some((p) => p.opts.text.includes("widget cards"))).toBe(false);
   });
 });
