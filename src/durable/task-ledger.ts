@@ -27,6 +27,25 @@ export type LedgerStatus = "queued" | "running" | "done" | "partial" | "blocked"
  *  readback, and neither is a human viewing the message (bd pibot-cida). */
 export type DeliveryEvidence = "ack" | "readback" | "viewed";
 
+/**
+ * Host-observed evidence that a run actually EXECUTED work (bd pibot-cida).
+ *
+ * The Nov 11 digest completed as `done` twice: once with only "Worker is on it … when they
+ * land" (an acceptance), once with "SWEEP NOT EXECUTED" and no tool use. A result claim is
+ * prose; the transcript is the observation. This receipt is produced by the runtime from the
+ * task session's own turn, never by the agent, and completion for a task that declared
+ * `executionRequired` needs a real tool call — an acknowledgement or a delegation notice is
+ * `partial`, not executed work. A genuine empty-but-executed search still completes.
+ */
+export interface ExecutionReceipt {
+  /** tool calls actually issued in THIS attempt's turn (0 = no execution happened) */
+  toolCalls: number;
+  /** tool names actually invoked, bounded and de-duplicated */
+  tools: string[];
+  /** the observation source: the task session transcript, not the agent's summary */
+  evidence: "session_transcript";
+}
+
 /** Evidence that a task's output was actually delivered (bd pibot-zy70).
  *  A message id alone proves neither *where* the result landed nor *what* it was, so the
  *  receipt is a tuple: account/bot + peer (destination) + message id + media type, with the
@@ -186,6 +205,12 @@ export interface LedgerTaskInput {
   /** optional exact sha256 of the original bytes. A different hash means the artifact was
    *  reconstructed, so completion stays partial and is labelled as reconstruction. */
   expectedArtifactSha256?: string;
+  /** true when the deliverable can only exist if the run actually used its tools (research,
+   *  scraping, file work). `done` then requires a host-observed execution receipt with at
+   *  least one real tool call this attempt; acceptance/delegation/acknowledgement prose and
+   *  tool-less research stay `partial` (bd pibot-cida). Genuine text-only tasks keep the
+   *  default (unset) contract and are unaffected. */
+  executionRequired?: boolean;
 }
 
 export interface LedgerEntry extends LedgerTaskInput {
@@ -221,6 +246,8 @@ export interface LedgerEntry extends LedgerTaskInput {
   decisions?: TaskDecision[];
   /** host readback of the contracted deliverable, if the task declared one */
   artifact?: ArtifactReceipt;
+  /** host-observed execution receipt for a task that declared `executionRequired` */
+  execution?: ExecutionReceipt;
   /** pi-durable task id, kept so cancel() works after a restart */
   durableId?: number;
 }
@@ -261,6 +288,9 @@ export interface TaskRunResult {
   evidence?: string;
   /** post-write readback of the artifact named in `outputLocation` (bd pibot-cida) */
   readback?: ContentReadback;
+  /** host-observed tool execution for a task that declared `executionRequired` (bd pibot-cida);
+   *  only the runtime may supply it, and an absent receipt leaves executed work unverified */
+  execution?: Omit<ExecutionReceipt, "evidence"> & { evidence?: ExecutionReceipt["evidence"] };
 }
 
 export interface TaskRunner {
@@ -493,6 +523,30 @@ function describeContentGap(
 }
 
 /**
+ * Why executed work is not proven (bd pibot-cida). A task that declared `executionRequired`
+ * completes only with a host-observed receipt that names real tool calls made THIS attempt.
+ * The gate is structural — it never pattern-matches the result for words like "NOT EXECUTED":
+ * a genuine empty search that ran its tools still completes, while an acceptance-only reply
+ * ("worker is on it") and a tool-less run stay `partial` with a precise reason.
+ */
+function describeExecutionGap(
+  required: boolean | undefined,
+  execution: Omit<ExecutionReceipt, "evidence"> & { evidence?: ExecutionReceipt["evidence"] } | undefined,
+): string | undefined {
+  if (!required) return undefined;
+  if (!execution) {
+    return "requested executed work but the run supplied no execution receipt (execution unverified)";
+  }
+  if (execution.evidence !== "session_transcript") {
+    return "requested executed work but the receipt is not a host transcript observation (execution unverified)";
+  }
+  if (!Number.isSafeInteger(execution.toolCalls) || execution.toolCalls < 1) {
+    return "requested executed work but this attempt made no tool calls — acceptance, delegation or acknowledgement is not execution";
+  }
+  return undefined;
+}
+
+/**
  * Why a contracted restore/repair deliverable is not verified (bd pibot-0xpf.5). The receipt is a
  * HOST readback of the exact path after the run. Bookkeeping text — “ledger updated”, “restore
  * pending”, a nonempty summary — never satisfies it, and a different hash is labelled a
@@ -629,6 +683,7 @@ export async function openTaskLedger(opts: { runner: TaskRunner; storageDir?: st
         let final: "done" | "partial" | "failed" | "blocked" = "done";
         let delivery: Omit<Delivery, "deliveredAt"> | undefined;
         let artifact: Omit<ArtifactReceipt, "verifiedAt"> | undefined;
+        let execution: TaskRunResult["execution"] | undefined;
         let runnerPartial: string | undefined;
         let runnerEvidence: string | undefined;
         let readback: ContentReadback | undefined;
@@ -643,6 +698,7 @@ export async function openTaskLedger(opts: { runner: TaskRunner; storageDir?: st
             delivery = raw.delivery;
             readback = raw.readback;
             artifact = raw.artifact;
+            execution = raw.execution;
             // Correlated evidence proves usable PARTIAL output, never task completion (bd pibot-jiqv).
             if (raw.status === "partial") runnerPartial = raw.partialReason ?? "the run returned a correlated partial result before it stopped";
             runnerEvidence = raw.evidence;
@@ -680,6 +736,11 @@ export async function openTaskLedger(opts: { runner: TaskRunner; storageDir?: st
           ? describeContentGap(contentExpect, task.input.outputLocation, readback)
           : undefined;
         if (contentProblem) final = "partial";
+        // Execution gate (bd pibot-cida): a research/tooling task that declared execution must
+        // prove it ran its tools. Acceptance-only and tool-less runs are partial; a genuine
+        // executed-but-empty search (tool calls > 0) still completes.
+        const executionProblem = ok ? describeExecutionGap(task.input.executionRequired, execution) : undefined;
+        if (executionProblem) final = "partial";
         const resultChars = text.length;
         text = text.slice(0, RESULT_CHARS);
         // Relative-date wording (bd pibot-wr9m): rewrite mis-stated relative words from the absolute
@@ -707,6 +768,15 @@ export async function openTaskLedger(opts: { runner: TaskRunner; storageDir?: st
               entry.dateCheck = { checked: dateGuard.checked, inconsistent: dateGuard.inconsistent, corrected: dateGuard.corrected, blocked: dateGuard.blocked, failures: dateGuard.failures };
             }
             if (artifact) entry.artifact = { ...filterUndefined(artifact), verifiedAt: now() };
+            // Keep the host-observed execution receipt with the record: an acceptance-only or
+            // tool-less attempt stays visible as such (bd pibot-cida).
+            if (execution?.evidence === "session_transcript") {
+              entry.execution = {
+                toolCalls: Number.isSafeInteger(execution.toolCalls) ? execution.toolCalls : 0,
+                tools: Array.isArray(execution.tools) ? execution.tools.slice(0, 24) : [],
+                evidence: "session_transcript",
+              };
+            }
             // Merge evidence the runner reported, and evidence appended concurrently while the
             // task was still `running` (a late reply can land before this terminal commit).
             if (deadlineFailure) entry.failure = "deadline";
@@ -725,6 +795,7 @@ export async function openTaskLedger(opts: { runner: TaskRunner; storageDir?: st
               const mismatch = deliveryProblem
                 ?? artifactProblem
                 ?? contentProblem
+                ?? executionProblem
                 ?? runnerPartial
                 ?? (dateGuard?.blocked ? "relative date wording contradicted the absolute date and could not be corrected safely" : "output only partly delivered");
               Object.assign(entry, { status: "partial", error: mismatch, result: text, updatedAt: now() });

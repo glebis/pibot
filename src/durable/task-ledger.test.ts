@@ -1005,3 +1005,93 @@ describe("combined content and artifact completion contracts", () => {
     } finally { await ledger.close(); }
   });
 });
+
+// bd pibot-cida: accepted/delegated, executed, blocked and partial are distinct. A research
+// task that declared execution cannot complete on an acceptance or a tool-less run, but a
+// genuinely executed empty search still completes and late recovery never rewrites history.
+describe("execution contract (bd pibot-cida)", () => {
+  const executed = (toolCalls: number, tools: string[] = []) => ({ toolCalls, tools, evidence: "session_transcript" as const });
+
+  it("records partial when the run only accepted/delegated the work", async () => {
+    const { r, notes } = runner(async () => ({
+      text: "Worker is on it — I'll report when they land.",
+      execution: executed(0),
+    }));
+    const ledger = await openTaskLedger({ runner: r });
+    try {
+      const t = await ledger.start({ ...input, executionRequired: true });
+      const entry = await until(() => ledger.get(t.id), (e) => e?.status === "partial" || e?.status === "done");
+      expect(entry.status).toBe("partial");
+      expect(entry.error).toContain("no tool calls");
+      expect(entry.execution).toMatchObject({ toolCalls: 0, evidence: "session_transcript" });
+      await until(async () => notes.length, (n) => n === 1);
+      expect(notes[0]).toContain("Task partial");
+    } finally { await ledger.close(); }
+  });
+
+  it("records partial when research reports no execution at all", async () => {
+    const { r } = runner(async () => ({ text: "SWEEP NOT EXECUTED — no tools were available.", execution: executed(0) }));
+    const ledger = await openTaskLedger({ runner: r });
+    try {
+      const t = await ledger.start({ ...input, executionRequired: true });
+      const entry = await until(() => ledger.get(t.id), (e) => e?.status === "partial" || e?.status === "done");
+      expect(entry.status).toBe("partial");
+      expect(entry.execution?.toolCalls).toBe(0);
+    } finally { await ledger.close(); }
+  });
+
+  it("records partial when an execution-required run supplies no host receipt", async () => {
+    const { r } = runner(async () => "Searched everything; nothing qualified.");
+    const ledger = await openTaskLedger({ runner: r });
+    try {
+      const t = await ledger.start({ ...input, executionRequired: true });
+      const entry = await until(() => ledger.get(t.id), (e) => e?.status === "partial" || e?.status === "done");
+      expect(entry.status).toBe("partial");
+      expect(entry.error).toContain("no execution receipt");
+    } finally { await ledger.close(); }
+  });
+
+  it("records done for a genuine executed-but-empty search with its scope", async () => {
+    const { r } = runner(async () => ({
+      text: "Searched the registry subjects A, B and C for the last 24h; no qualifying results. Empty by scope, not unexecuted.",
+      execution: executed(3, ["web_search", "fetch_page"]),
+    }));
+    const ledger = await openTaskLedger({ runner: r });
+    try {
+      const t = await ledger.start({ ...input, executionRequired: true });
+      const entry = await until(() => ledger.get(t.id), (e) => e?.status === "done" || e?.status === "partial");
+      expect(entry.status).toBe("done");
+      expect(entry.error).toBeUndefined();
+      expect(entry.execution).toMatchObject({ toolCalls: 3, tools: ["web_search", "fetch_page"], evidence: "session_transcript" });
+    } finally { await ledger.close(); }
+  });
+
+  it("does not change an unset execution contract (ordinary text-only task still completes)", async () => {
+    const { r } = runner(async () => "Here is the note you asked for.");
+    const ledger = await openTaskLedger({ runner: r });
+    try {
+      const t = await ledger.start(input);
+      const entry = await until(() => ledger.get(t.id), (e) => e?.status === "done" || e?.status === "partial");
+      expect(entry.status).toBe("done");
+      expect(entry.execution).toBeUndefined();
+    } finally { await ledger.close(); }
+  });
+
+  it("appends later verified recovery without rewriting the earlier attempt or re-notifying", async () => {
+    const { r, notes } = runner(async () => ({ text: "Worker is on it.", execution: executed(0) }));
+    const ledger = await openTaskLedger({ runner: r });
+    try {
+      const t = await ledger.start({ ...input, executionRequired: true });
+      const partial = await until(() => ledger.get(t.id), (e) => e?.status === "partial");
+      expect(partial.execution?.toolCalls).toBe(0);
+      const recovered = await ledger.appendEvidence(t.id, "Later verified sweep completed: 12 items, source registry R.", { cause: "late", usable: true });
+      expect(recovered?.status).toBe("partial"); // history keeps the unexecuted attempt
+      expect(recovered?.error).toBe(partial.error);
+      expect(recovered?.execution?.toolCalls).toBe(0);
+      expect(recovered?.evidence).toContain("Later verified sweep");
+      await until(() => ledger.get(t.id), (e) => Boolean(e?.usableReceipt));
+      await new Promise((res) => setTimeout(res, 50));
+      expect(notes).toHaveLength(1); // no duplicate completion notice
+    } finally { await ledger.close(); }
+  });
+});

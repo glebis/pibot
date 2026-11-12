@@ -4126,6 +4126,20 @@ export class PiBot implements HeartbeatHost {
     this.logSessionInventory(run.agentId, ck, `background task ${run.taskId} accepted`);
     // a task started from a voice call keeps that call's tool choice
     if (run.allowedTools) { const allow = new Set(run.allowedTools); session.setActiveToolsByName(session.getActiveToolNames().filter(n => allow.has(n))); }
+    // A task that declared execution must run on a capable session. A tool-less lane is a
+    // precise blocker up front — not a run that answers with invented tool-name probes and
+    // then records done (bd pibot-cida). Agents/lanes with real tools are unaffected.
+    if (run.executionRequired) {
+      const names = typeof (session as { getActiveToolNames?: () => string[] }).getActiveToolNames === "function"
+        ? session.getActiveToolNames()
+        : undefined;
+      if (Array.isArray(names) && names.length === 0) {
+        throw new BlockedError(
+          "This task requires tool execution, but its task session has no tools enabled. " +
+          "Start it on an agent/lane that actually exposes the needed tools (exec/research/file) instead of retrying invented tool names.",
+        );
+      }
+    }
     const resume = run.resumed
       ? "\n\nNote: an earlier attempt of this task was interrupted by a restart. This session shows what it already did — check before repeating any action (messages, writes, bookings)."
       : "";
@@ -4176,6 +4190,9 @@ export class PiBot implements HeartbeatHost {
       // collector into the per-task map.
       this.taskEvidence.set(run.taskId, evidence);
       this.taskRunStartedAt.set(run.taskId, Date.now());
+      // Snapshot the transcript boundary so execution evidence is THIS attempt's own turn,
+      // not a prior turn's tools (bd pibot-cida).
+      const beforeCount = (((session as { agent?: { state?: { messages?: unknown[] } } }).agent?.state?.messages) ?? []).length;
       await Promise.race([
         trackActivity({ kind: "task", label: run.title, agentId: run.agentId, chatKey: run.chatKey, session }, () => this.promptTaskWithCascade(run.agentId, session, ck, `[background task ${run.taskId}: "${run.title}" — requested from the owner's chat]\n\n${run.instructions}${resume}${decisionNote}\n\nWork on it now with your tools. Finish with a result report the owner reads in seconds: first line = the verdict, then up to three short lines (deliverable paths, provenance marker). Keep operational details (tool args, file sizes, failure forensics) in your own notes and event log — they are not posted to the owner's chat.`)),
         stop, limit,
@@ -4193,6 +4210,12 @@ export class PiBot implements HeartbeatHost {
       // reading the transcript so durable tasks do not finish with an empty result.
       await new Promise<void>((resolve) => setImmediate(resolve));
       const resultText = extractAssistantTextFromSession(session) ?? "";
+      // Host-observed execution receipt (bd pibot-cida): count the tool calls this attempt's
+      // turn actually made. Acceptance/delegation prose leaves this at zero, which the ledger
+      // turns into `partial` for a task that declared executionRequired.
+      const execution = run.executionRequired
+        ? { ...countTurnToolCalls((((session as { agent?: { state?: { messages?: unknown[] } } }).agent?.state?.messages) ?? []), beforeCount), evidence: "session_transcript" as const }
+        : undefined;
       // Post-write readback for a task that promised a specific addition to a named artifact
       // (bd pibot-cida). The run's own claim is not proof: the Nov 4 creator task answered
       // "Task done" AND "Not saved" while the note stayed unchanged. Here the runtime reads the
@@ -4236,9 +4259,10 @@ export class PiBot implements HeartbeatHost {
           ...(delivery ? { delivery } : {}),
           ...(artifact ? { artifact } : {}),
           ...(readback ? { readback } : {}),
+          ...(execution ? { execution } : {}),
         };
       }
-      return cleanText;
+      return execution ? { text: cleanText, execution } : cleanText;
     } catch (error) {
       // Deadline, not cancellation: a child result this task itself delegated may have arrived
       // just before the cap (bd pibot-jiqv). This also covers a prompt settled by session.abort()
@@ -5026,6 +5050,27 @@ function lastAssistantError(messages: unknown[]): string | null {
     return null;
   }
   return null;
+}
+
+/**
+ * Tool calls issued by one turn of a session transcript (bd pibot-cida). Structural evidence
+ * that the run executed work — never derived from the agent's prose. The slice starts at the
+ * caller's pre-prompt boundary so an earlier attempt's tools cannot count for this one.
+ */
+function countTurnToolCalls(messages: unknown[], from: number): { toolCalls: number; tools: string[] } {
+  let toolCalls = 0;
+  const tools: string[] = [];
+  for (const message of messages.slice(Math.max(0, from))) {
+    const m = message as { role?: string; content?: Array<{ type?: string; name?: string }> };
+    if (m?.role !== "assistant") continue;
+    for (const block of m.content ?? []) {
+      if (block?.type !== "toolCall" && block?.type !== "tool_use") continue;
+      toolCalls += 1;
+      const name = typeof block.name === "string" ? block.name.trim().slice(0, 60) : "";
+      if (name && !tools.includes(name) && tools.length < 24) tools.push(name);
+    }
+  }
+  return { toolCalls, tools };
 }
 
 function extractAssistantText(messages: unknown[]): string | null {
