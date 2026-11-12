@@ -827,6 +827,7 @@ export class PiBot implements HeartbeatHost {
    *  transport: private chats only, DEMO-marker state only (parseWidgetDemoState refuses anything
    *  else), state edit strictly BEFORE answering (an answer never changes widget state — spec). */
   private async handleWidgetQuery(t: Transport, q: WidgetQueryEvent): Promise<void> {
+    console.log(`[widgets] query from ${t.name}:${q.chatId}/${q.messageId ?? "inline"} data=${q.data.slice(0, 40)}`);
     if (!t.answerWidgetQuery || !t.editMessageWidgetData || !t.sendWidget) return; // widget-less transport, nothing to do
     // every handled card is a demo card; anything else (other senders' widgets, client-invented
     // data) is ignored without answering so the client times its query out silently
@@ -861,12 +862,22 @@ export class PiBot implements HeartbeatHost {
       return;
     }
     const chatData = initialWidgetDemoState();
-    const sent = await t.sendWidget(chatId, html, { allowQueries: true, chatData });
-    if (sent.messageId !== undefined) {
-      const key = `${t.name}:${chatId}:${sent.messageId}`;
-      this.widgetDemoStates.set(key, chatData);
-      while (this.widgetDemoStates.size > 100) this.widgetDemoStates.delete(this.widgetDemoStates.keys().next().value as string);
-      await t.push(chatId, { text: "Card sent — tap its button; the counter inside is bot-written state. /widgetdemo sends another." });
+    try {
+      const sent = await t.sendWidget(chatId, html, { allowQueries: true, chatData });
+      console.log(`[widgets] demo card sent to ${t.name}:${chatId} (message ${sent.messageId ?? "unknown"})`);
+      if (sent.messageId !== undefined) {
+        const key = `${t.name}:${chatId}:${sent.messageId}`;
+        this.widgetDemoStates.set(key, chatData);
+        while (this.widgetDemoStates.size > 100) this.widgetDemoStates.delete(this.widgetDemoStates.keys().next().value as string);
+        await t.push(chatId, { text: "Card sent — tap its button; the counter inside is bot-written state. Another demo follows the words again." });
+      } else {
+        await t.notifyError(chatId, "the widget API accepted the card but did not name the message — treat this as unverified");
+      }
+    } catch (e) {
+      // never an invisible failure again: the owner sees the honest short reason
+      const reason = (e instanceof Error ? e.message : String(e)).slice(0, 200);
+      console.error(`[widgets] sendWidget failed:`, reason);
+      await t.push(chatId, { text: `Widget probe could not send — ${reason}` });
     }
   }
 

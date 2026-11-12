@@ -1977,12 +1977,33 @@ describe("task ack confirmations", () => {
 });
 
 describe("widget demo trigger (Bot API 10.4)", () => {
+  function withWidgetMethods(t: ReturnType<typeof makeBot>["transport"], sendWidget: () => { messageId?: number }): void {
+    const f = t as unknown as Record<string, unknown>;
+    f.sendWidget = vi.fn(sendWidget);
+    f.answerWidgetQuery = vi.fn(async () => undefined);
+    f.editMessageWidgetData = vi.fn(async () => undefined);
+  }
+
   it("routes any demo mention in a private owner chat to the widget command, any language or form", async () => {
     for (const phrase of ["Widget demo!", "widget demo", "WIDGET  DEMO", "/widgetdemo", "Давайте создаем еще один демо.", "демо"]) {
       const t = makeBot();
       await t.transport.say(phrase);
-      expect(t.transport.pushed.some((p) => p.opts.text.includes("widget cards")), phrase).toBe(true);
+      expect(t.transport.pushed.some((p) => p.opts.text.includes("widget cards") || p.opts.text.includes("Card sent") || p.opts.text.includes("could not send")), phrase).toBe(true);
     }
+  });
+
+  it("a working transport reports the card and registers its demo state; a failing one reports the honest reason", async () => {
+    const ok = makeBot();
+    withWidgetMethods(ok.transport, () => ({ messageId: 55 }));
+    await ok.transport.say("демо");
+    expect(ok.transport.lastText()).toContain("Card sent");
+    const bad = makeBot();
+    withWidgetMethods(bad.transport, () => {
+      throw new Error("telegram sendWidget failed: HTTP 404");
+    });
+    await bad.transport.say("демо");
+    expect(bad.transport.lastText()).toContain("Widget probe could not send");
+    expect(bad.transport.lastText()).toContain("HTTP 404");
   });
 
   it("group and sub-bot chats keep normal routing even when they mention demo", async () => {
