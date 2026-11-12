@@ -17,6 +17,8 @@ export const WIDGET_HTML_MAX_BYTES = 32_768;
 export const WIDGET_HTML_COMPRESSED_MAX_BYTES = 4_096;
 export const WIDGET_STATE_MAX_BYTES = 1_024;
 export const WIDGET_REQUEST_MAX_BYTES = 64;
+/** One live probe card per chat per window — repeated demo requests must not stack identical cards. */
+export const WIDGET_DEMO_COOLDOWN_MS = 10 * 60_000;
 
 /** Marker inside the chat_data of every demo card the bot sends. A widget_query is handled
  *  only when the stored state for that message carries this marker — foreign widgets (including

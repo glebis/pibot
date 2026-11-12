@@ -68,7 +68,7 @@ import { correctRelativeDateClaims } from "./relative-date-guard.js";
 import { DISPLAY_TIME_ZONE } from "./time-zone.js";
 import { transcriptionGuardForInstructions } from "../plugins/transcription-exec-guard-plugin.js";
 import { DEFAULT_EXEC_ALLOWLIST } from "../plugins/exec-plugin.js";
-import { bumpWidgetDemoState, buildWidgetDemoHtml, initialWidgetDemoState, parseWidgetDemoState, widgetRequestOk, widgetHtmlWithinCaps, type WidgetQueryEvent } from "./widgets.js";
+import { bumpWidgetDemoState, buildWidgetDemoHtml, initialWidgetDemoState, parseWidgetDemoState, widgetRequestOk, widgetHtmlWithinCaps, WIDGET_DEMO_COOLDOWN_MS, type WidgetQueryEvent } from "./widgets.js";
 import { HERDR_AGENTS } from "../plugins/herdr-plugin.js";
 import { classifyModelError, ModelCascade, specProvider } from "./cascade.js";
 import type { DeadLetterSource, ModelErrorClass } from "./cascade.js";
@@ -822,6 +822,8 @@ export class PiBot implements HeartbeatHost {
   /** chat state of every demo widget card we sent, keyed transport:chatId:messageId — bounded so a
    *  forgotten card can never grow the map. Unknown keys (e.g. after a restart) make queries inert. */
   private widgetDemoStates = new Map<string, string>();
+  /** transport:chatId → ms of the last successfully sent demo card (dedupe window, WIDGET_DEMO_COOLDOWN_MS) */
+  private widgetDemoSentAt = new Map<string, number>();
 
   /** Bot API 10.4: a widget inside a message we sent asked the bot. Policy lives here, not in the
    *  transport: private chats only, DEMO-marker state only (parseWidgetDemoState refuses anything
@@ -856,6 +858,14 @@ export class PiBot implements HeartbeatHost {
       await t.notifyError(chatId, "this transport cannot send widget cards yet");
       return;
     }
+    // one live probe card per chat per window — a fresh "демо" must not stack identical cards
+    // (the owner saw three copies before this rule existed)
+    const dedupeKey = `${t.name}:${chatId}`;
+    const last = this.widgetDemoSentAt.get(dedupeKey);
+    if (last !== undefined && Date.now() - last < WIDGET_DEMO_COOLDOWN_MS) {
+      await t.push(chatId, { text: "The probe card is already live above — tap its button. Saying demo again soon would just stack a copy." });
+      return;
+    }
     const html = buildWidgetDemoHtml();
     if (!widgetHtmlWithinCaps(html)) {
       await t.notifyError(chatId, "widget demo HTML exceeds the spec caps — refusing to send");
@@ -869,6 +879,8 @@ export class PiBot implements HeartbeatHost {
         const key = `${t.name}:${chatId}:${sent.messageId}`;
         this.widgetDemoStates.set(key, chatData);
         while (this.widgetDemoStates.size > 100) this.widgetDemoStates.delete(this.widgetDemoStates.keys().next().value as string);
+        this.widgetDemoSentAt.set(dedupeKey, Date.now());
+        while (this.widgetDemoSentAt.size > 50) this.widgetDemoSentAt.delete(this.widgetDemoSentAt.keys().next().value as string);
         await t.push(chatId, { text: "Card sent — tap its button; the counter inside is bot-written state. Another demo follows the words again." });
       } else {
         await t.notifyError(chatId, "the widget API accepted the card but did not name the message — treat this as unverified");

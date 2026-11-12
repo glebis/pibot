@@ -2006,6 +2006,33 @@ describe("widget demo trigger (Bot API 10.4)", () => {
     expect(bad.transport.lastText()).toContain("HTTP 404");
   });
 
+  it("stacks no copies: a repeat within the cooldown points at the live card; after it expires it sends again", async () => {
+    const t = makeBot();
+    const send = vi.fn(() => ({ messageId: 99 }));
+    withWidgetMethods(t.transport, send as unknown as () => { messageId?: number });
+    const name = (t.transport as unknown as { name: string }).name;
+    await t.transport.say("демо");
+    expect(t.transport.lastText()).toContain("Card sent");
+    await t.transport.say("widget demo");
+    expect(send).toHaveBeenCalledTimes(1); // the second card would have been a stacked copy
+    expect(t.transport.lastText()).toContain("already live");
+    // a failed send arms no cooldown — the next request retries
+    const bad = makeBot();
+    const failing = vi.fn(() => {
+      throw new Error("telegram sendWidget failed: HTTP 502");
+    });
+    withWidgetMethods(bad.transport, failing as unknown as () => { messageId?: number });
+    await bad.transport.say("демо");
+    await bad.transport.say("демо ещё раз");
+    expect(failing).toHaveBeenCalledTimes(2);
+    // expired window: send a fresh card again
+    const b = t.bot as unknown as { widgetDemoSentAt: Map<string, number> };
+    b.widgetDemoSentAt.set(`${name}:42`, Date.now() - 11 * 60_000);
+    await t.transport.say("демо");
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(t.transport.lastText()).toContain("Card sent");
+  });
+
   it("group and sub-bot chats keep normal routing even when they mention demo", async () => {
     const t = makeBot();
     (t.agents.getOrCreateSession as ReturnType<typeof vi.fn>).mockResolvedValue({
