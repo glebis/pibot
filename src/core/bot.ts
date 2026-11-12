@@ -1731,10 +1731,8 @@ export class PiBot implements HeartbeatHost {
     "snooze 1h": "/snooze 1h",
     "snooze until morning": "/snooze until morning",
     "wake": "/wake",
-    // the widget demo is also reachable without the slash: a voice-transcribed
-    // "widget demo" and a typed "widgetdemo" both hit the command (which itself
-    // stays gated to private owner chats)
-    "widgetdemo": "/widgetdemo",
+    // the widget demo phrase matches fuzzily in routeUserTurn (punctuation-tolerant),
+    // so this table only needs the keyboard-facing variants
     "widget demo": "/widgetdemo",
   };
 
@@ -1758,6 +1756,10 @@ export class PiBot implements HeartbeatHost {
     // quick-action keyboard buttons arrive as plain text
     const quick = PiBot.QUICK_ACTIONS[text.toLowerCase()];
     if (quick) return void (await this.handleCommand(t, chatId, quick, incomingMessageId));
+    // widget demo probe: punctuation/case-tolerant (voice transcripts vary) — the phrase must
+    // stand alone (end of message, trailing punctuation only), so ordinary widget chatter still
+    // reaches the agent; the command itself stays gated to private owner chats
+    if (/(?:^|[^\p{L}\p{N}])widget\s*demo[!.,?;:\s…]*$/iu.test(text)) return void (await this.handleCommand(t, chatId, "/widgetdemo", incomingMessageId));
     // slash commands always work, even with a question pending
     if (text.startsWith("/")) return void (await this.handleCommand(t, chatId, text, incomingMessageId));
     if (lab?.requiresIsolatedConversation(t, chatId)) {

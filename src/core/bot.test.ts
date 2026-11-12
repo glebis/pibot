@@ -1976,6 +1976,27 @@ describe("task ack confirmations", () => {
   }
 });
 
+describe("widget demo trigger (Bot API 10.4)", () => {
+  it("routes the phrase with punctuation, spacing and slash forms to the widget command", async () => {
+    for (const phrase of ["Widget demo!", "widget demo", "WIDGET  DEMO", "/widgetdemo", "hey, widget demo."]) {
+      const t = makeBot();
+      await t.transport.say(phrase);
+      expect(t.transport.pushed.some((p) => p.opts.text.includes("widget cards")), phrase).toBe(true);
+    }
+  });
+
+  it("ordinary widget chatter still reaches the agent instead of the command", async () => {
+    const t = makeBot();
+    (t.agents.getOrCreateSession as ReturnType<typeof vi.fn>).mockResolvedValue({
+      agent: { state: { messages: [] } },
+      prompt: vi.fn(async () => undefined),
+    });
+    await t.transport.say("tell me about widget demos");
+    await t.transport.say("widget demo please");
+    expect(t.transport.pushed.some((p) => p.opts.text.includes("widget cards"))).toBe(false);
+  });
+});
+
 describe("inter-agent run identity across timeout (bd pibot-jiqv)", () => {
   it("a timed-out ask stays one tracked run, and a same-request retry joins it instead of hitting busy", async () => {
     const t = makeBot();
