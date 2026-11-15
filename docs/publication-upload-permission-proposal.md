@@ -1,0 +1,102 @@
+# Native-video publication: upload preflight and narrow permission proposal
+
+Date: 2026-11-15
+Tracking: `pibot-0xpf.13` (P2), under `pibot-0xpf`
+Status: **implementation prepared; NOT activated; NOT live-verified**
+
+This document is a reviewable proposal and an inspectable adapter. It grants no
+permission and performs no upload. Nothing here was applied to a production agent,
+browser profile, vault, or live instruction set.
+
+## Observed boundary (current committed source)
+
+- `src/plugins/exec-plugin.ts` exposes `agent-browser` only through an entry pinned to
+  `--cdp 9240`.
+- `validateAgentBrowser` accepts a curated posting-loop table (`AB_SUBCOMMANDS`):
+  `open`, `back`, `forward`, `reload`, `click`, `dblclick`, `hover`, `focus`,
+  `scrollintoview`, `check`, `uncheck`, `press`, `type`, `fill`, `select`, `scroll`,
+  `keyboard`, `snapshot`, `screenshot`, `get`, `is`, `wait`, `tab`.
+- `upload` (and `download`, `eval`, `cookies`, `storage`, `auth`, `network`, `set`,
+  `record`, `trace`, `dashboard`, `connect`, `pdf`, `batch`, `chat`) is absent from
+  that table and is refused.
+
+This proves a **local permission boundary** in the exec allowlist. It does not prove
+that CDP, Playwright, or any library is universally unable to upload. It does not
+justify requesting desktop-wide OS access, a login flow, or a new browser profile.
+
+The actual publication workflow (profile selection, caption approval, posting UI) is
+understood to live in private live agent instructions that are outside this repository.
+This brief does not edit them, so end-to-end enforcement inside the agent's live
+reasoning remains an **integration boundary**, not a completed change.
+
+## What was implemented here
+
+`src/core/publication-preflight.ts` is a pure, bounded contract:
+
+- `publicationPreflight(input)` returns one precise blocker when publication cannot
+  proceed, the effective upload capability, the exact media+caption intent with a
+  caption hash, the media fact, and a distinct lifecycle state:
+  `not_started | permission_blocked | implemented | staged | activated | verified`.
+- `dispatchPublication(report, dispatch)` refuses to call the publication callback
+  unless the report is `ok`, so a missing capability blocks **before** dispatch.
+- Delivery is tracked separately: `downloaded | delivered_to_chat | submitted |
+  confirmed_published`. A downloaded file or a chat delivery is never promoted to
+  submission or publication. A claimed submission with no upload capability is clamped
+  to the strongest verifiable local stage and reported as a contradiction.
+- A timed-out approval forces `not_started`; it can never be reported as staged work and
+  the report explicitly says not to recommend a restart.
+- `src/plugins/exec-plugin.ts` registers `publication_preflight`, which computes the
+  capability from the **same allowlist that plugin enforces** (including per-agent
+  overrides) via `browserUploadCapability`.
+
+## Narrow permission proposal (for owner review, not applied)
+
+If native-video upload is later approved, the smallest reviewable contract is:
+
+| Limit | Proposed value |
+| --- | --- |
+| Agent | `social` only |
+| Browser endpoint | existing fixed `--cdp 9240` only |
+| Media roots | resolved `knower/media` and `social/media` only |
+| Media types | regular `.mp4`, `.mov`, `.m4v`, `.webm` files |
+| Path checks | `realpath` must stay under a permitted root; symlinks rejected |
+| Arguments | no alternate host/port/URL/CDP flags; no shell chaining |
+| New privileges | none — no desktop control, login, profile, network or filesystem broadening |
+| Tools | none installed (no Peekaboo or equivalent) |
+
+`validateUploadPermissionRequest` encodes exactly these rejections and is covered by
+deterministic fixtures. It is a review artifact: adding the `upload` subcommand to
+`AB_SUBCOMMANDS` or to the allowlist would be a separate, owner-approved change and is
+**not** done here.
+
+## Lifecycle truth table used by the report
+
+| Situation | lifecycle | ok |
+| --- | --- | --- |
+| no approval | `not_started` | false |
+| approval timed out | `not_started` (never `staged`) | false |
+| approved but upload missing | `permission_blocked` | false |
+| adapter exists, upload missing | `implemented` | false |
+| upload present, staged but not activated | `staged` | false |
+| upload present, activated, approved | `activated` | true |
+| upload present, live verification done | `verified` | true |
+| submitted but not confirmed | unchanged | false — verify canonical id, do not repost |
+| confirmed published | unchanged | false — do not repost/delete |
+
+## Live verification plan (NOT executed)
+
+For a later owner-approved run, in this order, on a disposable test destination:
+
+1. Confirm `browserUploadCapability` still reports the intended boundary from the
+   deployed allowlist.
+2. Confirm the fixed endpoint `9240` and the `social` agent are the only route used.
+3. Confirm a media file inside an approved root is accepted and a symlink/traversal
+   outside it is rejected.
+4. Upload one small test video with an approved caption; distinguish locally:
+   downloaded -> delivered to chat (test copy) -> submitted -> confirmed published with
+   canonical post id/url/account/content version.
+5. Confirm a repeated read of one cache is not treated as independent confirmation.
+6. Record the lifecycle as `verified` only after step 4's canonical confirmation.
+
+Activation and live verification require separate owner decisions. This brief does not
+perform either.

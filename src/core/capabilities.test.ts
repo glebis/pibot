@@ -83,8 +83,8 @@ describe("capability registry", () => {
     const expected = new Map<string, string[]>([
       ["agent-comms", ["agent_message", "agent_ask", "agent_list", "handoff"]],
       ["knowledge", ["knowledge_share", "knowledge_read"]],
-      ["vault-file", ["vault_search", "vault_read", "vault_write"]],
-      ["exec", ["exec_run"]],
+      ["vault-file", ["vault_search", "vault_read", "vault_stat", "vault_write", "vault_log_append"]],
+      ["exec", ["exec_run", "publication_preflight"]],
       ["attend", ["attend_enqueue", "attend_list", "attend_mark"]],
       ["telegram-responder", ["inbox_pending", "followups_open", "draft_reply"]],
       ["delegate", ["delegate_cli"]],

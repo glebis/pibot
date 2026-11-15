@@ -1,0 +1,365 @@
+/**
+ * Native-video publication preflight (bd pibot-0xpf.13).
+ *
+ * The production boundary this inspects is the exec allowlist, not a private browser
+ * profile: the browser-mate route pins `agent-browser --cdp 9240` and curates a
+ * posting-loop command set with no `upload` subcommand. That is a LOCAL permission
+ * boundary, not proof that CDP or a library cannot upload, and it does not justify
+ * asking for desktop-wide OS access.
+ *
+ * The contract is intentionally inspectable and truthful:
+ *  - a missing upload capability returns ONE precise blocker before any promise or dispatch;
+ *  - downloaded media and delivery to chat are distinct from submission and confirmation;
+ *  - a timed-out approval is "not started", never "staged", and never a restart recommendation;
+ *  - this module grants no permission and performs no upload.
+ */
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { createHash } from "node:crypto";
+
+export type PublicationLifecycle =
+  | "not_started"
+  | "permission_blocked"
+  | "implemented"
+  | "staged"
+  | "activated"
+  | "verified";
+
+/** Evidence level for the deliverable itself, strongest last. */
+export type PublicationDelivery =
+  | "not_started"
+  | "downloaded"
+  | "delivered_to_chat"
+  | "submitted"
+  | "confirmed_published";
+
+export type ApprovalStatus = "none" | "pending" | "approved" | "timed_out";
+
+/** What the effective production route can actually do. Computed from the live allowlist. */
+export interface UploadCapability {
+  available: boolean;
+  /** e.g. "exec:agent-browser --cdp 9240" */
+  boundary: string;
+  /** human-readable reason, safe to show the owner */
+  detail: string;
+}
+
+export interface PublicationIntent {
+  /** exact local media path already produced for publication */
+  mediaPath: string;
+  /** exact approved caption — never paraphrased or substituted */
+  caption: string;
+  /** canonical destination, e.g. "x" */
+  destination: string;
+}
+
+export interface PublicationObserved {
+  downloaded?: boolean;
+  deliveredToChat?: boolean;
+  submitted?: boolean;
+  confirmedPublished?: boolean;
+}
+
+export interface PublicationPreflightInput {
+  intent: PublicationIntent;
+  upload: UploadCapability;
+  approval?: { status: ApprovalStatus; detail?: string };
+  observed?: PublicationObserved;
+  /** self-reported lifecycle from the caller; the report may only downgrade it */
+  claimedLifecycle?: PublicationLifecycle;
+}
+
+export interface PublicationMediaFact {
+  exists: boolean;
+  regular: boolean;
+  bytes?: number;
+}
+
+export interface PublicationPreflightReport {
+  lifecycle: PublicationLifecycle;
+  delivery: PublicationDelivery;
+  ok: boolean;
+  /** single precise blocker for display */
+  blocker?: string;
+  /** every blocker found, for an inspectable review */
+  blockers: string[];
+  intent: PublicationIntent & { captionSha256: string };
+  upload: UploadCapability;
+  media: PublicationMediaFact;
+  limits: string[];
+}
+
+const LIMITS = [
+  "downloaded media and chat delivery are local/transport facts, not publication evidence",
+  "submitted is not confirmed published; repeated reads of one cache are not independent proof",
+  "this preflight inspects the exec allowlist only; it grants no upload, login, browser or network permission",
+  "it does not inspect or edit private live agent instructions",
+];
+
+function sha256(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function inspectMedia(mediaPath: string): PublicationMediaFact {
+  try {
+    const stat = fs.lstatSync(mediaPath);
+    if (stat.isSymbolicLink()) return { exists: true, regular: false };
+    return { exists: true, regular: stat.isFile(), bytes: stat.size };
+  } catch {
+    return { exists: false, regular: false };
+  }
+}
+
+/**
+ * Derive the delivery stage from observed facts, never above what the effective route
+ * can substantiate. A claimed submission with no upload capability is clamped to the
+ * strongest verifiable local/transport stage and reported as a contradiction.
+ */
+function deriveDelivery(
+  observed: PublicationObserved | undefined,
+  uploadAvailable: boolean,
+): { delivery: PublicationDelivery; contradiction?: string } {
+  const facts = observed ?? {};
+  const local: PublicationDelivery = facts.deliveredToChat ? "delivered_to_chat" : facts.downloaded ? "downloaded" : "not_started";
+  if (facts.confirmedPublished) {
+    return uploadAvailable
+      ? { delivery: "confirmed_published" }
+      : {
+          delivery: local,
+          contradiction:
+            "confirmed_published was reported, but the effective route has no upload capability; that claim cannot be substantiated and is not publication evidence",
+        };
+  }
+  if (facts.submitted) {
+    return uploadAvailable
+      ? { delivery: "submitted" }
+      : {
+          delivery: local,
+          contradiction:
+            "submitted was reported, but the effective route has no upload capability; downloaded or chat-delivered media is not a submission",
+        };
+  }
+  return { delivery: local };
+}
+
+function deriveLifecycle(
+  input: PublicationPreflightInput,
+  approval: ApprovalStatus,
+): { lifecycle: PublicationLifecycle; blockers: string[] } {
+  const blockers: string[] = [];
+  const claimed = input.claimedLifecycle ?? "not_started";
+
+  if (approval === "timed_out") {
+    return {
+      lifecycle: "not_started",
+      blockers: [
+        "development approval timed out before any inspection, change, test or staging; nothing is staged and nothing awaits activation — this is not a restart issue, so do not recommend restarting",
+      ],
+    };
+  }
+
+  if (!input.upload.available) {
+    if (claimed === "staged" || claimed === "activated" || claimed === "verified") {
+      return {
+        lifecycle: "permission_blocked",
+        blockers: [`claimed lifecycle "${claimed}" cannot be true: ${input.upload.detail}`],
+      };
+    }
+    if (claimed === "implemented") {
+      return { lifecycle: "implemented", blockers: [`implemented in source only and not activatable: ${input.upload.detail}`] };
+    }
+    return {
+      lifecycle: "permission_blocked",
+      blockers: [`native-video publication is blocked before dispatch: ${input.upload.detail}. Downloaded media and chat delivery are not publication.`],
+    };
+  }
+
+  return { lifecycle: claimed, blockers: [] };
+}
+
+/**
+ * Bounded readiness report for one exact publication intent. Pure: it reads only file
+ * metadata, performs no network/browser/upload action, and never relabels local facts
+ * as publication.
+ */
+export function publicationPreflight(input: PublicationPreflightInput): PublicationPreflightReport {
+  const approval = input.approval?.status ?? "none";
+  const { delivery, contradiction } = deriveDelivery(input.observed, input.upload.available);
+  const { lifecycle, blockers } = deriveLifecycle(input, approval);
+  const media = inspectMedia(input.intent.mediaPath);
+
+  if (contradiction) blockers.push(contradiction);
+  if (approval === "pending") blockers.push("approval is still pending; no publication may be promised or dispatched");
+  if (approval === "none" && lifecycle !== "not_started") blockers.push("no approval is recorded for this publication intent");
+  if (!input.intent.caption.trim()) blockers.push("caption is empty; publishing requires the exact approved caption");
+  if (!input.intent.destination.trim()) blockers.push("destination is empty; publishing requires one explicit destination");
+  if (!media.exists) blockers.push(`media file does not exist: ${input.intent.mediaPath}`);
+  else if (!media.regular) blockers.push(`media path is not a regular file: ${input.intent.mediaPath}`);
+  if (delivery === "confirmed_published") blockers.push("publication is already confirmed; do not repost, delete or retry it");
+  else if (delivery === "submitted") blockers.push("submission is unconfirmed; verify the canonical post id/url/account/content before any retry — do not repost");
+
+  const dispatchable =
+    input.upload.available &&
+    approval === "approved" &&
+    (lifecycle === "activated" || lifecycle === "verified") &&
+    media.exists &&
+    media.regular &&
+    delivery !== "submitted" &&
+    delivery !== "confirmed_published" &&
+    input.intent.caption.trim().length > 0 &&
+    input.intent.destination.trim().length > 0 &&
+    blockers.length === 0;
+
+  if (!dispatchable && blockers.length === 0) {
+    blockers.push(`publication is not dispatchable in lifecycle "${lifecycle}"; it requires an approved, activated upload route`);
+  }
+
+  return {
+    lifecycle,
+    delivery,
+    ok: dispatchable,
+    ...(blockers.length ? { blocker: blockers[0] } : {}),
+    blockers,
+    intent: { ...input.intent, captionSha256: sha256(input.intent.caption) },
+    upload: input.upload,
+    media,
+    limits: [...LIMITS],
+  };
+}
+
+/**
+ * The only sanctioned dispatch path for a preflighted intent. It refuses to call the
+ * publication callback unless the report is ok — a missing capability therefore blocks
+ * before any publication work starts, instead of being discovered mid-promise.
+ */
+export async function dispatchPublication(
+  report: PublicationPreflightReport,
+  dispatch: (intent: PublicationPreflightReport["intent"]) => Promise<void>,
+): Promise<{ dispatched: boolean; blocker?: string }> {
+  if (!report.ok) return { dispatched: false, blocker: report.blocker ?? "publication preflight did not approve dispatch" };
+  await dispatch(report.intent);
+  return { dispatched: true };
+}
+
+// ─── Reviewable narrow permission proposal ───────────────────────────────────
+//
+// This is a proposal contract, not an authority grant. Nothing in this module adds a
+// subcommand to the exec allowlist or opens a browser. The proposal is deliberately
+// narrower than the incident remediation chatter: fixed existing endpoint, social agent
+// only, approved media roots/types, realpath + symlink rejection, no alternate
+// host/port/shell chaining, and no new desktop/login/network privileges.
+
+export const UPLOAD_PERMISSION_PROPOSAL = {
+  endpoint: "9240",
+  agentId: "social",
+  mediaRootLabels: ["knower/media", "social/media"],
+  mediaExtensions: [".mp4", ".mov", ".m4v", ".webm"],
+} as const;
+
+export interface MediaRoot {
+  /** one of UPLOAD_PERMISSION_PROPOSAL.mediaRootLabels */
+  label: string;
+  /** resolved absolute root the host already trusts */
+  path: string;
+}
+
+export interface UploadPermissionRequest {
+  endpoint: string;
+  agentId: string;
+  mediaPath: string;
+  roots: MediaRoot[];
+  /** proposed extra arguments after the pinned --cdp prefix, for endpoint/shape review */
+  argv?: string[];
+}
+
+const SHELL_CHAINING = /[;`|]|\$\(|&&/;
+const ALTERNATE_ENDPOINT_FLAG = /^--(?:host|port|endpoint|url|remote-debugging-port|browser-url|cdp-url)/i;
+const URL_SCHEME = /^(?:https?|wss?|file):\/\//i;
+
+/**
+ * Validate a proposed upload request against the narrow contract. Returns every
+ * rejection, so an operator can review the exact limits. It never executes anything
+ * and never mutates the filesystem.
+ */
+export function validateUploadPermissionRequest(
+  request: UploadPermissionRequest,
+  proposal: typeof UPLOAD_PERMISSION_PROPOSAL = UPLOAD_PERMISSION_PROPOSAL,
+): { ok: boolean; errors: string[] } {
+  const errors: string[] = [];
+  if (typeof request.endpoint !== "string" || request.endpoint !== proposal.endpoint) {
+    errors.push(`endpoint must be exactly "${proposal.endpoint}"`);
+  }
+  if (typeof request.agentId !== "string" || request.agentId !== proposal.agentId) {
+    errors.push(`agent must be exactly "${proposal.agentId}"`);
+  }
+
+  const allowedLabels = new Set<string>(proposal.mediaRootLabels);
+  const permittedRoots: Array<{ label: string; real: string }> = [];
+  if (!Array.isArray(request.roots) || request.roots.length === 0) {
+    errors.push("at least one permitted media root is required");
+  } else {
+    for (const root of request.roots) {
+      if (!root || typeof root.label !== "string" || !allowedLabels.has(root.label)) {
+        errors.push(`root label "${String(root?.label)}" is not permitted`);
+        continue;
+      }
+      if (typeof root.path !== "string" || root.path.length === 0 || root.path.includes("\0")) {
+        errors.push(`root "${root.label}" has an invalid path`);
+        continue;
+      }
+      try {
+        const stat = fs.lstatSync(root.path);
+        if (stat.isSymbolicLink() || !stat.isDirectory()) {
+          errors.push(`root "${root.label}" must be a real directory, not a symlink`);
+          continue;
+        }
+        permittedRoots.push({ label: root.label, real: fs.realpathSync(root.path) });
+      } catch {
+        errors.push(`root "${root.label}" is unavailable`);
+      }
+    }
+  }
+
+  if (typeof request.mediaPath !== "string" || request.mediaPath.length === 0 || request.mediaPath.includes("\0")) {
+    errors.push("media path is invalid");
+  } else {
+    try {
+      const stat = fs.lstatSync(request.mediaPath);
+      if (stat.isSymbolicLink()) {
+        errors.push("media path must not be a symlink");
+      } else if (!stat.isFile()) {
+        errors.push("media path must be a regular file");
+      } else {
+        const real = fs.realpathSync(request.mediaPath);
+        if (!permittedRoots.some((root) => real === root.real || real.startsWith(root.real + path.sep))) {
+          errors.push("media path escapes the permitted media roots");
+        }
+        const extension = path.extname(real).toLowerCase();
+        if (!(proposal.mediaExtensions as readonly string[]).includes(extension)) {
+          errors.push(`media type "${extension || "(none)"}" is not approved`);
+        }
+      }
+    } catch {
+      errors.push("media path does not exist");
+    }
+  }
+
+  if (request.argv !== undefined) {
+    if (!Array.isArray(request.argv)) {
+      errors.push("argv must be an array");
+    } else {
+      for (const argument of request.argv) {
+        if (typeof argument !== "string") { errors.push("every argv element must be a string"); continue; }
+        if (SHELL_CHAINING.test(argument)) errors.push("shell chaining is not permitted");
+        if (ALTERNATE_ENDPOINT_FLAG.test(argument)) errors.push(`alternate endpoint flag "${argument}" is not permitted`);
+        if (URL_SCHEME.test(argument)) errors.push("alternate host or URL is not permitted");
+      }
+      const cdpAt = request.argv.indexOf("--cdp");
+      if (cdpAt !== -1 && request.argv[cdpAt + 1] !== proposal.endpoint) {
+        errors.push(`--cdp must be exactly "${proposal.endpoint}"`);
+      }
+    }
+  }
+
+  return { ok: errors.length === 0, errors };
+}

@@ -1,11 +1,19 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
+import { createHash, randomUUID } from "node:crypto";
 import type { InlineExtension } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { truncate } from "../core/util.js";
 
 const DEFAULT_MAX_BYTES = 256 * 1024;
 const READ_CHAR_LIMIT = 20_000;
+const DEFAULT_LOG_SECTION = "Log";
+/** A lock whose recorded holder is provably gone may be reclaimed after this long. */
+const LOCK_STALE_MS = 30_000;
+const LOCK_MAX_ATTEMPTS = 3;
+/** Vault lock files are hidden so vault_search (which skips dot entries) never indexes them. */
+const lockPathFor = (target: string) => path.join(path.dirname(target), `.${path.basename(target)}.pibot.lock`);
 
 export interface VaultPluginDeps {
   /** absolute path to the owner's Obsidian vault; the only accessible root */
@@ -14,12 +22,250 @@ export interface VaultPluginDeps {
   maxBytes?: number;
 }
 
+type ReadSnapshot =
+  | { ok: true; text: string; bytes: number; sha256: string }
+  | { ok: false; reason: string };
+
+interface Heading {
+  /** byte offset of the heading line start */
+  lineStart: number;
+  /** byte offset of the heading line end (before the newline) */
+  lineEnd: number;
+  level: number;
+  title: string;
+}
+
+interface LockHolder {
+  pid: number;
+  host: string;
+  acquiredAt: number;
+}
+
+function sha256(value: string | Buffer): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function isHash(value: string): boolean {
+  return /^[a-f0-9]{64}$/i.test(value);
+}
+
+/** Per-target in-process queue: concurrent tool calls in this daemon serialize instead of racing. */
+const queues = new Map<string, Promise<unknown>>();
+
+function serialize<T>(key: string, work: () => Promise<T>): Promise<T> {
+  const previous = queues.get(key) ?? Promise.resolve();
+  const next = previous.then(work, work);
+  queues.set(key, next.catch(() => undefined));
+  return next;
+}
+
+function readLockHolder(lockPath: string): LockHolder | undefined {
+  try {
+    const raw = JSON.parse(fs.readFileSync(lockPath, "utf8")) as Partial<LockHolder>;
+    if (typeof raw.pid !== "number" || !Number.isInteger(raw.pid) || raw.pid <= 0) return undefined;
+    return {
+      pid: raw.pid,
+      host: typeof raw.host === "string" ? raw.host : "unknown",
+      acquiredAt: typeof raw.acquiredAt === "number" ? raw.acquiredAt : 0,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function holderIsAlive(holder: LockHolder | undefined): boolean {
+  if (!holder) return false;
+  if (holder.host !== os.hostname()) return true; // cannot disprove a live holder on another host: never steal
+  try {
+    process.kill(holder.pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 /**
- * Opt-in plugin: read/write files inside the owner's Obsidian vault.
- * The vault is otherwise read-only ground truth for agents; agents that are
- * granted the "vault-file" capability may also create notes there (e.g.
- * Sources/ saves, Daily note edits) — strictly scoped to the vault directory.
+ * Cross-process advisory lock for one vault file. Deliberately conservative: a live
+ * holder makes the caller fail closed instead of waiting, and a lock from another host
+ * is never stolen. A process that ignores this lock can still race the final rename;
+ * the expected-hash precondition is the second line of defence. See the note on
+ * cross-process limits in the tool descriptions.
  */
+function acquireFileLock(target: string): () => void {
+  const lockPath = lockPathFor(target);
+  const payload = JSON.stringify({ pid: process.pid, host: os.hostname(), acquiredAt: Date.now() } satisfies LockHolder);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.writeFileSync(lockPath, payload, { flag: "wx", mode: 0o600 });
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      const holder = readLockHolder(lockPath);
+      const age = Date.now() - (holder?.acquiredAt ?? 0);
+      if (holderIsAlive(holder) || age < LOCK_STALE_MS) {
+        throw new Error(
+          holder?.pid
+            ? `another writer (pid ${holder.pid} on ${holder.host}) holds ${path.basename(lockPath)}`
+            : `another writer holds ${path.basename(lockPath)}`,
+        );
+      }
+      if (attempt >= LOCK_MAX_ATTEMPTS) throw new Error(`could not reclaim stale lock ${path.basename(lockPath)}`);
+      try { fs.unlinkSync(lockPath); } catch { /* another process may have reclaimed it */ }
+    }
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    try {
+      const holder = readLockHolder(lockPath);
+      if (holder && holder.pid !== process.pid) return; // a takeover must not be undone here
+      fs.unlinkSync(lockPath);
+    } catch { /* already gone */ }
+  };
+}
+
+/**
+ * Read the whole file under a byte cap. A short/oversized read is never returned as
+ * content to be written back: that is exactly how a truncated view becomes a full
+ * replacement. O_NOFOLLOW closes the symlink-swap window between confinement and read.
+ */
+function readComplete(target: string, cap: number): ReadSnapshot {
+  let fd: number | undefined;
+  try {
+    const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+    if (!stat) return { ok: false, reason: "missing" };
+    if (stat.isSymbolicLink()) return { ok: false, reason: "target is a symlink" };
+    if (!stat.isFile()) return { ok: false, reason: "target is not a regular file" };
+    if (stat.size > cap) return { ok: false, reason: `file is ${stat.size} bytes, complete read caps at ${cap}; refusing to rewrite an incomplete read` };
+    fd = fs.openSync(target, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    const fstat = fs.fstatSync(fd);
+    if (!fstat.isFile()) return { ok: false, reason: "target is not a regular file" };
+    if (fstat.size > cap) return { ok: false, reason: `file is ${fstat.size} bytes, complete read caps at ${cap}; refusing to rewrite an incomplete read` };
+    const buffer = Buffer.alloc(fstat.size);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const read = fs.readSync(fd, buffer, offset, buffer.length - offset, offset);
+      if (read <= 0) break;
+      offset += read;
+    }
+    if (offset !== buffer.length) return { ok: false, reason: "short read; refusing to rewrite an incomplete read" };
+    if (buffer.includes(0)) return { ok: false, reason: "file contains NUL bytes (not a text note)" };
+    return { ok: true, text: buffer.toString("utf8"), bytes: buffer.length, sha256: sha256(buffer) };
+  } catch (error) {
+    return { ok: false, reason: `read failed: ${String(error)}` };
+  } finally {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* ignore */ } }
+  }
+}
+
+/** Temp-file + fsync + rename. A failure before the rename leaves the prior file untouched. */
+function writeAtomic(target: string, content: string): void {
+  const dir = path.dirname(target);
+  const temporary = path.join(dir, `.${path.basename(target)}.${randomUUID()}.tmp`);
+  const existing = fs.lstatSync(target, { throwIfNoEntry: false });
+  const mode = existing && existing.isFile() ? existing.mode & 0o777 : 0o600;
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(temporary, "wx", mode);
+    fs.writeFileSync(fd, content, "utf8");
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(temporary, target);
+  } catch (error) {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* ignore */ } }
+    try { fs.unlinkSync(temporary); } catch { /* ignore */ }
+    throw error;
+  }
+}
+
+function findHeadings(text: string): Heading[] {
+  const headings: Heading[] = [];
+  let lineStart = 0;
+  while (lineStart <= text.length) {
+    const newline = text.indexOf("\n", lineStart);
+    const lineEnd = newline === -1 ? text.length : newline;
+    const line = text.slice(lineStart, lineEnd);
+    const match = /^(#{1,6})[ \t]+(.+?)[ \t]*\r?$/.exec(line);
+    if (match) headings.push({ lineStart, lineEnd, level: match[1].length, title: match[2].trim() });
+    if (newline === -1) break;
+    lineStart = newline + 1;
+  }
+  return headings;
+}
+
+interface SectionSlice {
+  bodyStart: number;
+  bodyEnd: number;
+  /** true when there is another heading at or above this section's level after it */
+  hasNext: boolean;
+}
+
+function findSection(text: string, headings: Heading[], name: string): SectionSlice | undefined {
+  const wanted = name.trim().toLowerCase();
+  const index = headings.findIndex((heading) => heading.title.toLowerCase() === wanted);
+  if (index === -1) return undefined;
+  const heading = headings[index];
+  const next = headings.slice(index + 1).find((candidate) => candidate.level <= heading.level);
+  let bodyStart = heading.lineEnd;
+  if (text[bodyStart] === "\r") bodyStart++;
+  if (text[bodyStart] === "\n") bodyStart++;
+  return { bodyStart, bodyEnd: next ? next.lineStart : text.length, hasNext: Boolean(next) };
+}
+
+function entryAlreadyPresent(sectionText: string, entry: string): boolean {
+  const normalize = (value: string) => value.replace(/\r\n/g, "\n").split("\n").map((line) => line.trimEnd());
+  const haystack = normalize(sectionText);
+  const needle = normalize(entry).filter((line, index, all) => !(index === all.length - 1 && line === ""));
+  if (needle.length === 0) return false;
+  return haystack.some((_, start) => needle.every((line, offset) => (haystack[start + offset] ?? "") === line));
+}
+
+type AppendResult =
+  | { ok: true; text: string; duplicate: boolean }
+  | { ok: false; reason: string };
+
+/**
+ * Insert an entry at the end of a named Markdown section without touching any other
+ * byte. The section is bounded by the next heading at the same or a higher level.
+ * A missing section is an error: inventing a structure is a rewrite, not an append.
+ */
+function appendToSection(text: string, sectionName: string, entry: string): AppendResult {
+  const headings = findHeadings(text);
+  const slice = findSection(text, headings, sectionName);
+  if (!slice) {
+    const available = headings.map((heading) => heading.title);
+    return {
+      ok: false,
+      reason: available.length
+        ? `section "${sectionName}" not found; available sections: ${available.join(", ")}`
+        : `section "${sectionName}" not found; the note has no Markdown headings`,
+    };
+  }
+  const sectionText = text.slice(slice.bodyStart, slice.bodyEnd);
+  if (entryAlreadyPresent(sectionText, entry)) return { ok: true, text, duplicate: true };
+
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const entryText = entry.replace(/\r\n/g, "\n").trim();
+  const entryLines = entryText.split("\n").join(eol);
+  let insertAt = slice.bodyEnd;
+  while (insertAt > slice.bodyStart && /\s/.test(text[insertAt - 1])) insertAt--;
+
+  let inserted: string;
+  if (insertAt === slice.bodyStart) {
+    // Empty section: keep the heading/newline structure, add a blank line only before a following heading.
+    const needsLeading = !(slice.bodyStart > 0 && text[slice.bodyStart - 1] === "\n");
+    inserted = `${needsLeading ? eol : ""}${entryLines}${eol}${slice.hasNext ? eol : ""}`;
+  } else {
+    // Insert after the last non-whitespace byte and let the section's existing trailing
+    // whitespace provide the blank line before the next heading.
+    const tail = text.slice(insertAt, slice.bodyEnd);
+    inserted = `${eol}${entryLines}${tail.includes("\n") ? "" : eol}`;
+  }
+  return { ok: true, text: text.slice(0, insertAt) + inserted + text.slice(insertAt), duplicate: false };
+}
+
 export function vaultPlugin(deps: VaultPluginDeps): InlineExtension {
   const vaultDir = path.resolve(deps.vaultDir);
   const maxBytes = deps.maxBytes ?? DEFAULT_MAX_BYTES;
@@ -118,7 +364,7 @@ export function vaultPlugin(deps: VaultPluginDeps): InlineExtension {
         name: "vault_read",
         label: "Read vault file",
         description:
-          "Read a text file from the owner's Obsidian vault. Accepts vault-relative or absolute paths; the resolved path must stay inside the vault. Use for ground-truth personal context (notes, Sources/, Daily notes, templates).",
+          "Read a text file from the owner's Obsidian vault. Accepts vault-relative or absolute paths; the resolved path must stay inside the vault. Use for ground-truth personal context (notes, Sources/, Daily notes, templates). A truncated read reports `truncated` and no sha256; never write that view back as a full replacement.",
         parameters: Type.Object({
           path: Type.String({ description: "Path relative to the vault root (or absolute inside the vault), e.g. 'Sources/20260901-knowledge-graph-creator.md'" }),
         }),
@@ -129,9 +375,14 @@ export function vaultPlugin(deps: VaultPluginDeps): InlineExtension {
             const stat = fs.statSync(target);
             if (!stat.isFile()) return refuse("not a file");
             if (stat.size > maxBytes) return refuse(`file is ${stat.size} bytes, vault_read caps at ${maxBytes}`);
-            const raw = fs.readFileSync(target, "utf8");
-            const text = raw.length > 20_000 ? `${truncate(raw, 20_000)}\n\n[truncated — read in sections via smaller files or ask the owner]` : raw;
-            return { content: [{ type: "text", text }], details: { ok: true, path: path.relative(vaultDir, target) } };
+            const buffer = fs.readFileSync(target);
+            const raw = buffer.toString("utf8");
+            const truncated = raw.length > READ_CHAR_LIMIT;
+            const text = truncated ? `${truncate(raw, READ_CHAR_LIMIT)}\n\n[truncated — read in sections via smaller files or ask the owner]` : raw;
+            return {
+              content: [{ type: "text", text }],
+              details: { ok: true, path: path.relative(vaultDir, target), bytes: stat.size, truncated, ...(truncated ? {} : { sha256: sha256(buffer) }) },
+            };
           } catch (e) {
             return { content: [{ type: "text", text: `read failed: ${String(e)}` }], details: { ok: false } };
           }
@@ -139,13 +390,42 @@ export function vaultPlugin(deps: VaultPluginDeps): InlineExtension {
       });
 
       pi.registerTool({
+        name: "vault_stat",
+        label: "Stat vault file",
+        description:
+          "Return a file's byte size, modification time and sha256 inside the vault without reading it into the conversation. Use the sha256 as the version precondition for vault_write replacement or vault_log_append. A file above the read cap reports complete:false and no hash; it cannot be rewritten safely.",
+        parameters: Type.Object({
+          path: Type.String({ description: "Path relative to the vault root (or absolute inside the vault)" }),
+        }),
+        async execute(_tcid, params) {
+          const target = resolveInsideVault(params.path);
+          if (!target) return refuse("path must resolve to a file inside the vault");
+          const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+          if (!stat) return { content: [{ type: "text", text: `not found: ${params.path}` }], details: { ok: false, exists: false } };
+          if (stat.isSymbolicLink() || !stat.isFile()) return refuse("not a regular file inside the vault");
+          const snapshot = readComplete(target, maxBytes);
+          const report = {
+            path: path.relative(vaultDir, target),
+            bytes: stat.size,
+            mtimeMs: stat.mtimeMs,
+            complete: snapshot.ok,
+            sha256: snapshot.ok ? snapshot.sha256 : null,
+            ...(snapshot.ok ? {} : { reason: snapshot.reason }),
+          };
+          return { content: [{ type: "text", text: JSON.stringify(report) }], details: { ok: true, ...report } };
+        },
+      });
+
+      pi.registerTool({
         name: "vault_write",
         label: "Write vault file",
         description:
-          "Create or overwrite a text file inside the owner's Obsidian vault (resolved path must stay inside the vault). Write only with owner intent or when following an established vault convention — match the existing note format exactly (e.g. Sources/YYYYMMDD-slug.md frontmatter, Daily/YYYYMMDD.md).",
+          "Create a new note inside the owner's Obsidian vault, or deliberately REPLACE an existing note. A new path is created. Replacing an existing file requires replace:true AND expectedSha256 from vault_stat/vault_read (the file version you saw); a mismatch is refused and leaves the file intact. Routine additions to an existing note (e.g. a Daily log line) must use vault_log_append instead. Resolved paths must stay inside the vault.",
         parameters: Type.Object({
           path: Type.String({ description: "Path relative to the vault root (or absolute inside the vault)" }),
-          content: Type.String({ description: "Full file content to write (overwrites existing content)" }),
+          content: Type.String({ description: "Full file content. Only used to create a new note or to replace an existing one with replace:true." }),
+          replace: Type.Optional(Type.Boolean({ description: "Explicitly replace an existing file. Requires expectedSha256." })),
+          expectedSha256: Type.Optional(Type.String({ description: "sha256 of the existing file as returned by vault_stat or a complete vault_read." })),
         }),
         async execute(_tcid, params) {
           const target = resolveInsideVault(params.path);
@@ -153,16 +433,117 @@ export function vaultPlugin(deps: VaultPluginDeps): InlineExtension {
           const bytes = Buffer.byteLength(params.content, "utf8");
           if (bytes > maxBytes) return refuse(`content is ${bytes} bytes, vault_write caps at ${maxBytes}`);
           try {
-            const leaf = fs.lstatSync(target, { throwIfNoEntry: false });
-            if (leaf?.isDirectory()) return refuse("target is a directory");
-            fs.mkdirSync(path.dirname(target), { recursive: true });
-            fs.writeFileSync(target, params.content, "utf8");
-            return {
-              content: [{ type: "text", text: `Wrote ${bytes} bytes to ${path.relative(vaultDir, target)}` }],
-              details: { ok: true, path: path.relative(vaultDir, target), bytes },
-            };
+            return await serialize(target, async () => {
+              const existing = fs.lstatSync(target, { throwIfNoEntry: false });
+              if (existing?.isDirectory()) return refuse("target is a directory");
+              if (existing?.isSymbolicLink()) return refuse("target is a symlink");
+              if (!existing) {
+                fs.mkdirSync(path.dirname(target), { recursive: true });
+                const reconfined = resolveInsideVault(params.path);
+                if (!reconfined || reconfined !== target) return refuse("path escaped the vault while creating the note");
+                const release = acquireFileLock(target);
+                try {
+                  if (fs.lstatSync(target, { throwIfNoEntry: false })) return refuse("target appeared while creating the note; nothing written");
+                  writeAtomic(target, params.content);
+                } finally { release(); }
+                const digest = sha256(params.content);
+                return {
+                  content: [{ type: "text", text: `Created ${bytes} bytes at ${path.relative(vaultDir, target)} (sha256 ${digest.slice(0, 12)}…)` }],
+                  details: { ok: true, created: true, path: path.relative(vaultDir, target), bytes, sha256: digest },
+                };
+              }
+              if (params.replace !== true) {
+                return refuse(`"${path.relative(vaultDir, target)}" already exists. Use vault_log_append for a routine addition, or pass replace:true with expectedSha256 for an intentional full replacement.`);
+              }
+              if (typeof params.expectedSha256 !== "string" || !isHash(params.expectedSha256)) {
+                return refuse("replacing an existing file requires expectedSha256 (64 hex chars) from vault_stat or a complete vault_read");
+              }
+              const expected = params.expectedSha256.toLowerCase();
+              const release = acquireFileLock(target);
+              try {
+                const current = readComplete(target, maxBytes);
+                if (!current.ok) return refuse(current.reason);
+                if (current.sha256 !== expected) {
+                  return refuse(`version conflict: ${path.relative(vaultDir, target)} changed since the expected sha256 (now ${current.sha256.slice(0, 12)}…); nothing written — re-read the current version before replacing`);
+                }
+                writeAtomic(target, params.content);
+              } finally { release(); }
+              return {
+                content: [{ type: "text", text: `Replaced ${path.relative(vaultDir, target)} (${bytes} bytes, sha256 ${sha256(params.content).slice(0, 12)}…)` }],
+                details: { ok: true, created: false, replaced: true, path: path.relative(vaultDir, target), bytes, sha256: sha256(params.content) },
+              };
+            });
           } catch (e) {
             return { content: [{ type: "text", text: `write failed: ${String(e)}` }], details: { ok: false } };
+          }
+        },
+      });
+
+      pi.registerTool({
+        name: "vault_log_append",
+        label: "Append to vault note section",
+        description:
+          "Append one entry to a named section of an existing Markdown note (default section \"Log\"). Section-aware and idempotent: the exact entry already present is skipped, all other bytes (frontmatter, template, other sections) are preserved, and a file that cannot be read completely is refused rather than rewritten. Same-process writers serialize; another PiBot process honors an advisory lock. A foreign writer that ignores the lock can still race the final rename, so pass expectedSha256 when the version matters. Use this for Daily log lines and other routine additions; never rewrite the whole note.",
+        parameters: Type.Object({
+          path: Type.String({ description: "Path relative to the vault root (or absolute inside the vault)" }),
+          entry: Type.String({ description: "Entry text to append (one or more lines)" }),
+          section: Type.Optional(Type.String({ description: "Markdown heading text without the leading '#', e.g. 'Log' (default)" })),
+          expectedSha256: Type.Optional(Type.String({ description: "Optional version precondition from vault_stat; a mismatch is refused as a stale-writer conflict." })),
+        }),
+        async execute(_tcid, params) {
+          const target = resolveInsideVault(params.path);
+          if (!target) return refuse("path must resolve to a file inside the vault");
+          const section = (params.section ?? DEFAULT_LOG_SECTION).trim();
+          if (!section || section.length > 120 || /[\r\n\0]/.test(section)) return refuse("section must be a single heading line of at most 120 characters");
+          const entry = params.entry.replace(/\r\n/g, "\n").trim();
+          if (!entry) return refuse("entry must contain text");
+          if (Buffer.byteLength(entry, "utf8") > maxBytes) return refuse(`entry is ${Buffer.byteLength(entry, "utf8")} bytes, vault_log_append caps at ${maxBytes}`);
+          try {
+            return await serialize(target, async () => {
+              const existing = fs.lstatSync(target, { throwIfNoEntry: false });
+              if (existing?.isDirectory()) return refuse("target is a directory");
+              if (existing?.isSymbolicLink()) return refuse("target is a symlink");
+              if (!existing) {
+                fs.mkdirSync(path.dirname(target), { recursive: true });
+                const reconfined = resolveInsideVault(params.path);
+                if (!reconfined || reconfined !== target) return refuse("path escaped the vault while creating the note");
+                const release = acquireFileLock(target);
+                try {
+                  if (fs.lstatSync(target, { throwIfNoEntry: false })) return refuse("target appeared while creating the note; nothing written");
+                  writeAtomic(target, `## ${section}\n\n${entry}\n`);
+                } finally { release(); }
+                return {
+                  content: [{ type: "text", text: `Created ${path.relative(vaultDir, target)} with the first "${section}" entry.` }],
+                  details: { ok: true, created: true, appended: true, duplicate: false, path: path.relative(vaultDir, target), section },
+                };
+              }
+              const release = acquireFileLock(target);
+              try {
+                const current = readComplete(target, maxBytes);
+                if (!current.ok) return refuse(current.reason);
+                if (params.expectedSha256 !== undefined) {
+                  if (!isHash(params.expectedSha256)) return refuse("expectedSha256 must be 64 hex characters");
+                  if (current.sha256 !== params.expectedSha256.toLowerCase()) {
+                    return refuse(`version conflict: ${path.relative(vaultDir, target)} changed since the expected sha256 (now ${current.sha256.slice(0, 12)}…); nothing written`);
+                  }
+                }
+                const result = appendToSection(current.text, section, entry);
+                if (!result.ok) return refuse(result.reason);
+                if (result.duplicate) {
+                  return {
+                    content: [{ type: "text", text: `Skipped duplicate entry in "${section}" of ${path.relative(vaultDir, target)}; file unchanged.` }],
+                    details: { ok: true, created: false, appended: false, duplicate: true, path: path.relative(vaultDir, target), section },
+                  };
+                }
+                writeAtomic(target, result.text);
+                return {
+                  content: [{ type: "text", text: `Appended to "${section}" in ${path.relative(vaultDir, target)} (${Buffer.byteLength(entry, "utf8")} bytes; ${Buffer.byteLength(result.text, "utf8")} bytes total, sha256 ${sha256(result.text).slice(0, 12)}…)` }],
+                  details: { ok: true, created: false, appended: true, duplicate: false, path: path.relative(vaultDir, target), section, bytes: Buffer.byteLength(result.text, "utf8"), sha256: sha256(result.text) },
+                };
+              } finally { release(); }
+            });
+          } catch (e) {
+            return { content: [{ type: "text", text: `append failed: ${String(e)}` }], details: { ok: false } };
           }
         },
       });

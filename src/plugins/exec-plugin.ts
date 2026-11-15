@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import type { InlineExtension } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { childEnv } from "../core/child-env.js";
+import { publicationPreflight, type UploadCapability } from "../core/publication-preflight.js";
 import { classifyGroqPartsFailure, classifyKeySetupInvocation, formatProviderDiagnostic } from "../core/provider-diagnostics.js";
 import { truncate } from "../core/util.js";
 import { appendExecTrace, searchExecTrace, readExecArtifactExtract, ARTIFACT_MAX_PAGE_BYTES, ARTIFACT_PAGE_BYTES, type ExecTraceInput } from "./exec-trace.js";
@@ -438,6 +439,37 @@ export const DEFAULT_EXEC_ALLOWLIST: ExecAllowEntry[] = [
   { bin: "agent-browser", pin: ["--cdp", "9240"], validate: validateAgentBrowser },
 ];
 
+/**
+ * What the real exec route can do for native-video publication. This reads the SAME
+ * allowlist the plugin will enforce (including per-agent overrides), so it cannot
+ * report a capability the route does not have. The posting-loop table deliberately has
+ * no `upload` entry; that is a local permission boundary, not a universal CDP limit.
+ */
+export function browserUploadCapability(allowlist: ExecAllowEntry[] = DEFAULT_EXEC_ALLOWLIST): UploadCapability {
+  const entry = allowlist.find((candidate) => path.basename(candidate.bin) === "agent-browser");
+  const pinned = entry?.pin?.map(resolveTilde);
+  const endpointPinned = Boolean(pinned && pinned.length >= 2 && pinned[0] === "--cdp" && pinned[1] === "9240");
+  if (!entry || !endpointPinned) {
+    return {
+      available: false,
+      boundary: "exec:agent-browser",
+      detail: "no agent-browser entry pinned to --cdp 9240 is on this agent's exec allowlist",
+    };
+  }
+  if (!Object.prototype.hasOwnProperty.call(AB_SUBCOMMANDS, "upload")) {
+    return {
+      available: false,
+      boundary: "exec:agent-browser --cdp 9240",
+      detail: "the curated posting-loop allowlist has no upload subcommand; only open/click/type/fill/snapshot/get/is/wait/screenshot/tab are allowed",
+    };
+  }
+  return {
+    available: true,
+    boundary: "exec:agent-browser --cdp 9240",
+    detail: "an upload subcommand is allowlisted on the pinned endpoint",
+  };
+}
+
 
 /** Strict flag/positional check. Returns an error string or undefined. */
 /** Strict flag/positional check (single pass: flag values are consumed, never counted as positionals). */
@@ -733,6 +765,44 @@ export function execPlugin(deps: ExecPluginDeps): InlineExtension {
             ].filter(Boolean).join("\n");
             return { content: [{ type: "text" as const, text }], details: { ok: false, exitCode: typeof err.code === "number" ? err.code : null } };
           }
+        },
+      });
+      pi.registerTool({
+        name: "publication_preflight",
+        label: "Publication preflight",
+        description:
+          "Check this agent's REAL exec route before promising or dispatching a native-video publication. Returns a bounded JSON report: the effective upload capability, one precise blocker when publication is impossible, the exact media+caption intent with a caption hash, and the delivery stage. Downloaded media and chat delivery never count as submission or publication. A timed-out approval reports not started (never staged) and must not trigger a restart.",
+        parameters: Type.Object({
+          mediaPath: Type.String({ description: "Exact local media file intended for publication" }),
+          caption: Type.String({ description: "Exact approved caption supplied by the owner; never paraphrase or substitute" }),
+          destination: Type.String({ description: "Canonical destination, e.g. 'x'" }),
+          approvalStatus: Type.Optional(Type.Union([Type.Literal("none"), Type.Literal("pending"), Type.Literal("approved"), Type.Literal("timed_out")], { description: "Current development/permission approval state (default none)" })),
+          claimedLifecycle: Type.Optional(Type.Union([
+            Type.Literal("not_started"), Type.Literal("permission_blocked"), Type.Literal("implemented"),
+            Type.Literal("staged"), Type.Literal("activated"), Type.Literal("verified"),
+          ], { description: "Self-reported lifecycle; the report may only downgrade it" })),
+          downloaded: Type.Optional(Type.Boolean({ description: "Media has been downloaded locally" })),
+          deliveredToChat: Type.Optional(Type.Boolean({ description: "Media was delivered to the owner chat (NOT publication)" })),
+          submitted: Type.Optional(Type.Boolean({ description: "A submission was attempted (not confirmed published)" })),
+          confirmedPublished: Type.Optional(Type.Boolean({ description: "Publication is independently confirmed (canonical post id/url/account/content)" })),
+        }),
+        async execute(_id, params) {
+          const report = publicationPreflight({
+            intent: { mediaPath: params.mediaPath, caption: params.caption, destination: params.destination },
+            upload: browserUploadCapability(allowlist),
+            approval: { status: params.approvalStatus ?? "none" },
+            observed: {
+              downloaded: params.downloaded,
+              deliveredToChat: params.deliveredToChat,
+              submitted: params.submitted,
+              confirmedPublished: params.confirmedPublished,
+            },
+            claimedLifecycle: params.claimedLifecycle,
+          });
+          return {
+            content: [{ type: "text" as const, text: JSON.stringify(report) }],
+            details: { ok: report.ok, lifecycle: report.lifecycle, delivery: report.delivery, ...(report.blocker ? { blocker: report.blocker } : {}) },
+          };
         },
       });
     },

@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI, InlineExtension, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { DEFAULT_EXEC_ALLOWLIST, execPlugin, resolveExec, validateGroqKeySetup, type ExecAllowEntry } from "./exec-plugin.js";
+import { DEFAULT_EXEC_ALLOWLIST, browserUploadCapability, execPlugin, resolveExec, validateGroqKeySetup, type ExecAllowEntry } from "./exec-plugin.js";
 import { testTmpDir } from "../test-temp.js";
 
 function factoryOf(ext: InlineExtension): (pi: ExtensionAPI) => void {
@@ -758,6 +758,64 @@ describe("yt-dlp simulate-control flags", () => {
       const r = await resolveExec(["yt-dlp", "--skip-download", "--no-simulate", "--ignore-config", "--write-subs", "--print", "title", "https://youtu.be/N8mV_E3IcZU"], { agentDir: dir, workspace: dir }, allow);
       expect(r.error).toBeUndefined();
       expect(r.argv).toContain("--no-simulate");
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe("publication preflight at the real exec boundary", () => {
+  it("reports the pinned browser route's missing upload capability", () => {
+    const capability = browserUploadCapability(DEFAULT_EXEC_ALLOWLIST);
+    expect(capability.available).toBe(false);
+    expect(capability.boundary).toBe("exec:agent-browser --cdp 9240");
+    expect(capability.detail).toContain("no upload subcommand");
+    expect(browserUploadCapability([{ bin: "agent-browser" }]).detail).toContain("pinned to --cdp 9240");
+    expect(browserUploadCapability([]).detail).toContain("no agent-browser entry");
+  });
+
+  it("blocks a native-video promise before dispatch and never calls publish", async () => {
+    const dir = testTmpDir("pibot-pub-boundary-");
+    try {
+      const media = path.join(dir, "clip.mp4");
+      fs.writeFileSync(media, "mp4");
+      const { pi, tools } = captureTools();
+      factoryOf(execPlugin({ workspace: dir, agentDir: dir }))(pi);
+      expect(tools.has("publication_preflight")).toBe(true);
+      const result = await tools.get("publication_preflight")!.execute("p", {
+        mediaPath: media,
+        caption: "exact approved caption",
+        destination: "x",
+        approvalStatus: "approved",
+        claimedLifecycle: "activated",
+        deliveredToChat: true,
+      });
+      const report = JSON.parse(result.content[0].text);
+      expect(report.ok).toBe(false);
+      expect(report.lifecycle).toBe("permission_blocked");
+      expect(report.delivery).toBe("delivered_to_chat");
+      expect(report.blocker).toContain("no upload subcommand");
+      expect(report.intent.caption).toBe("exact approved caption");
+      expect(report.intent.captionSha256).toMatch(/^[a-f0-9]{64}$/);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("a missing allowlist entry is a permission boundary, not an activated capability", async () => {
+    const dir = testTmpDir("pibot-pub-boundary-");
+    try {
+      const media = path.join(dir, "clip.mp4");
+      fs.writeFileSync(media, "mp4");
+      const { pi, tools } = captureTools();
+      factoryOf(execPlugin({ workspace: dir, agentDir: dir, allowlist: [{ bin: "/bin/echo" }] }))(pi);
+      const result = await tools.get("publication_preflight")!.execute("p", {
+        mediaPath: media,
+        caption: "exact approved caption",
+        destination: "x",
+        approvalStatus: "approved",
+        claimedLifecycle: "staged",
+      });
+      const report = JSON.parse(result.content[0].text);
+      expect(report.ok).toBe(false);
+      expect(report.lifecycle).toBe("permission_blocked");
+      expect(report.blocker).toContain("no agent-browser entry");
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 });
