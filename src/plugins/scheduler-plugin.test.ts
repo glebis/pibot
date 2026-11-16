@@ -84,6 +84,50 @@ describe("scheduler plugin", () => {
     expect(job?.delivery).toBe("agent");
   });
 
+  it("persists a structured digest contract with the schedule", async () => {
+    const { tools } = pluginFor();
+    const cutoff = Date.now() + 3600_000;
+    await tools.get("schedule_create")!.execute("t1", {
+      title: "daily research digest", when: "in 1h", kind: "task", delivery: "agent",
+      digestScope: ["ai-agents", "local-llms"],
+      digestExclusions: ["crypto-noise"],
+      digestCutoffAt: cutoff,
+      digestTimeZone: "Europe/Berlin",
+    });
+    const job = scheduler.list().find((j) => j.title === "daily research digest");
+    expect(job?.digest).toEqual({
+      scope: ["ai-agents", "local-llms"],
+      exclusions: ["crypto-noise"],
+      cutoffAt: cutoff,
+      timeZone: "Europe/Berlin",
+    });
+  });
+
+  it("does not invent an empty exclusion list when none was captured", async () => {
+    const { tools } = pluginFor();
+    const cutoff = Date.now() + 3600_000;
+    await tools.get("schedule_create")!.execute("t1", {
+      title: "digest without exclusions", when: "in 1h", kind: "task", delivery: "agent",
+      digestScope: ["ai-agents"],
+      digestCutoffAt: cutoff,
+      digestTimeZone: "Europe/Berlin",
+    });
+    const job = scheduler.list().find((j) => j.title === "digest without exclusions");
+    expect(job?.digest?.exclusions).toBeUndefined();
+    expect(Object.prototype.hasOwnProperty.call(job?.digest ?? {}, "exclusions")).toBe(false);
+  });
+
+  it("keeps an explicitly empty exclusion list as the owner's decision", async () => {
+    const { tools } = pluginFor();
+    await tools.get("schedule_create")!.execute("t1", {
+      title: "digest with no exclusions", when: "in 1h", kind: "task", delivery: "agent",
+      digestScope: ["ai-agents"], digestExclusions: [],
+      digestCutoffAt: Date.now() + 3600_000, digestTimeZone: "Europe/Berlin",
+    });
+    const job = scheduler.list().find((j) => j.title === "digest with no exclusions");
+    expect(job?.digest?.exclusions).toEqual([]);
+  });
+
   it("shows and resumes an automatically paused schedule", async () => {
     const { tools } = pluginFor();
     const job = scheduler.create({

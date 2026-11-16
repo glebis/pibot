@@ -139,7 +139,7 @@ export function digestPlugin(deps: DigestPluginDeps): InlineExtension {
         description: [
           `Decide the daily research-digest verdict from what actually happened to each subject's search, and get the wording to report.`,
           `THIN is returned only when EVERY subject was searched and nothing qualified. A search that is still running, is waiting on the owner, was deferred, or failed is PARTIAL/UNAVAILABLE, never thin — report that state honestly and do not pad or guess.`,
-          `Pass the scheduled occurrence's contract (workflowId, scope, exclusions, cutoffAt, timeZone) so the scope, the exclusions and the cutoff survive a timeout or a late reply; an already authorized scheduled scope needs no reconfirmation.`,
+          `Pass the scheduled occurrence's contract (workflowId, scope, exclusions, cutoffAt, timeZone) so the scope, the exclusions and the cutoff survive a timeout or a late reply; an already authorized scheduled scope needs no reconfirmation, and a subject the owner excluded is forbidden — never search it or call it authorized.`,
           `Call it right before reporting the digest, with one entry per active subject.`,
         ].join(" "),
         parameters: Type.Object({
@@ -282,8 +282,8 @@ export function digestPlugin(deps: DigestPluginDeps): InlineExtension {
         name: "digest_scope_check",
         label: "Digest scope check",
         description: [
-          `Decide whether a research scope question still needs the owner, before asking it.`,
-          `An already authorized scheduled scope does NOT need reconfirmation — asking burns the run's deadline and the answer can arrive after the task has already failed. Call this with the subjects you are about to search; a subject outside the authorized scope still needs authorization.`,
+          `Decide whether a research scope question still needs the owner, before asking it, and whether the scope is blocked.`,
+          `An already authorized scheduled scope does NOT need reconfirmation — asking burns the run's deadline and the answer can arrive after the task has already failed. Call this with the subjects you are about to search; a subject outside the authorized scope still needs authorization. A subject the owner explicitly EXCLUDED is forbidden for this occurrence: it is blocked before any work and is never described as authorized.`,
           `Pass the contract inline, or pass workflowId to read today's stored contract instead of retyping it.`,
         ].join(" "),
         parameters: Type.Object({
@@ -294,12 +294,22 @@ export function digestPlugin(deps: DigestPluginDeps): InlineExtension {
         async execute(_toolCallId, params) {
           const stored = params.contract ? normalizeContract(params.contract as Partial<DigestContract>).contract : recorded(params.workflowId);
           const check = scopeConfirmationRequired(stored, params.subjects);
-          const text = check.required
-            ? `Scope confirmation required: ${check.reason}.`
-            : `No scope confirmation needed: ${check.reason}.`;
+          const text = check.decision === "excluded"
+            ? `Scope blocked: ${check.reason}. Do not search or ask to reconfirm the excluded subject(s).`
+            : check.decision === "needs-authority"
+              ? `Scope confirmation required: ${check.reason}.`
+              : `No scope confirmation needed: ${check.reason}.`;
           return {
             content: [{ type: "text", text }],
-            details: { required: check.required, reason: check.reason, occurrence: stored ? contractOccurrenceKey(stored) : undefined },
+            details: {
+              decision: check.decision,
+              blocked: check.blocked,
+              required: check.required,
+              reason: check.reason,
+              outside: check.outside,
+              excluded: check.excluded,
+              occurrence: stored ? contractOccurrenceKey(stored) : undefined,
+            },
           };
         },
       });

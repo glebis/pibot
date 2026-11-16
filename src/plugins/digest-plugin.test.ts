@@ -297,8 +297,67 @@ describe("scheduled digest contract (bd pibot-sfsv)", () => {
       contract: CONTRACT,
     });
     const r = await call("digest_scope_check", { subjects: ["ai-agents", "wild-new-topic"], workflowId: "sc_igkw5m" });
-    expect(r.details.required).toBe(true);
+    expect(r.details).toMatchObject({ decision: "needs-authority", blocked: true, required: true });
     expect(r.content[0].text).toContain("wild-new-topic");
+  });
+
+  it("blocks an excluded subject instead of describing it as authorized", async () => {
+    await call("digest_verdict", {
+      subjects: [{ subject: "ai-agents", state: "running" }],
+      contract: CONTRACT,
+    });
+    const r = await call("digest_scope_check", { subjects: ["crypto-noise"], workflowId: "sc_igkw5m" });
+    expect(r.details).toMatchObject({ decision: "excluded", blocked: true, required: false, excluded: ["crypto-noise"] });
+    expect(r.content[0].text).toContain("Scope blocked");
+    expect(r.content[0].text).toContain("crypto-noise");
+    expect(r.content[0].text).not.toContain("already authorizes");
+    expect(r.content[0].text).not.toContain("No scope confirmation needed");
+  });
+
+  it("blocks a mixed allowed+excluded request before work even though no confirmation is appropriate", async () => {
+    await call("digest_verdict", {
+      subjects: [{ subject: "ai-agents", state: "running" }],
+      contract: CONTRACT,
+    });
+    const r = await call("digest_scope_check", { subjects: ["ai-agents", "local-llms", "crypto-noise"], workflowId: "sc_igkw5m" });
+    expect(r.details).toMatchObject({ decision: "excluded", blocked: true, required: false, excluded: ["crypto-noise"] });
+    expect(r.content[0].text).not.toContain("already authorizes");
+    expect(r.content[0].text).not.toContain("Scope confirmation required");
+  });
+
+  it("keeps an excluded subject out of coverage even when the agent searched it", async () => {
+    const r = await call("digest_verdict", {
+      subjects: [
+        { subject: "ai-agents", state: "completed", qualified: 1 },
+        { subject: "local-llms", state: "completed", qualified: 1 },
+        { subject: "crypto-noise", state: "completed", qualified: 9 },
+      ],
+      contract: CONTRACT,
+    });
+    expect(r.details.verdict).toBe("partial");
+    expect(r.details.coverage).toMatchObject({ excludedSearched: ["crypto-noise"], complete: false });
+    expect(r.details.scopeCheck).toMatchObject({ decision: "excluded", blocked: true });
+    expect(r.content[0].text).toContain("crypto-noise: excluded by the owner but searched anyway");
+  });
+
+  it("keeps an explicitly stated zero from a late reply instead of inheriting the earlier count", async () => {
+    await call("digest_verdict", {
+      subjects: [
+        { subject: "ai-agents", state: "completed", qualified: 2 },
+        { subject: "local-llms", state: "completed", qualified: 1 },
+      ],
+      contract: CONTRACT,
+    });
+    const r = await call("digest_late_result", {
+      subjects: [
+        { subject: "ai-agents", state: "completed", qualified: 0 },
+        { subject: "local-llms", state: "completed", qualified: 0 },
+      ],
+      contract: CONTRACT,
+    });
+    expect(r.details).toMatchObject({ changed: true, resubmitted: false, verdict: "thin" });
+    const stored = JSON.parse(fs.readFileSync(path.join(agentDir, "state", "digest-verdict.json"), "utf8"));
+    expect(stored.subjects.map((entry: { qualified: number }) => entry.qualified)).toEqual([0, 0]);
   });
 
   it("records one final summary per occurrence instead of duplicating an unchanged settled verdict", async () => {

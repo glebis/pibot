@@ -975,6 +975,74 @@ describe("PiBot fire delivery", () => {
     expect(t.promptSpy.mock.calls[0][0] as string).toContain("Compose a short, natural message telling the user this is due now");
   });
 
+  it("forwards a scheduled digest contract to the fired turn without rewriting it", async () => {
+    const t = makeBot();
+    await t.transport.say("remember this chat");
+    t.promptSpy.mockClear();
+    const cutoff = Date.UTC(2026, 10, 15, 7, 8);
+    await t.bot.deliverFire(
+      {
+        id: "scdigest", agentId: "assistant", chat: { transport: "mock", chatId: "42" },
+        title: "daily research digest", kind: "task", dueAt: Date.UTC(2026, 10, 15, 6, 0),
+        wake: "normal", delivery: "agent", status: "pending", createdAt: 0, firedCount: 0,
+        digest: {
+          scope: ["ai-agents", "local-llms"],
+          exclusions: ["crypto-noise"],
+          cutoffAt: cutoff,
+          timeZone: "Europe/Berlin",
+        },
+      },
+      false
+    );
+    const arg = t.promptSpy.mock.calls[0][0] as string;
+    expect(arg).toContain("[scheduler] EXECUTE now:");
+    expect(arg).toContain("[digest-contract]");
+    expect(arg).toContain('"workflowId":"scdigest"');
+    expect(arg).toContain('"occurrence":"scdigest@2026-11-15"');
+    expect(arg).toContain('"scope":["ai-agents","local-llms"]');
+    expect(arg).toContain('"exclusions":["crypto-noise"]');
+    expect(arg).toContain(`"cutoffAt":${cutoff}`);
+    expect(arg).toContain('"timeZone":"Europe/Berlin"');
+    expect(arg).toContain("Pass these fields unchanged");
+  });
+
+  it("never invents an empty exclusion list for a scheduled digest", async () => {
+    const t = makeBot();
+    await t.transport.say("remember this chat");
+    t.promptSpy.mockClear();
+    const cutoff = Date.UTC(2026, 10, 15, 7, 8);
+    await t.bot.deliverFire(
+      {
+        id: "scdigest2", agentId: "assistant", chat: { transport: "mock", chatId: "42" },
+        title: "daily research digest", kind: "task", dueAt: Date.UTC(2026, 10, 15, 6, 0),
+        wake: "normal", delivery: "agent", status: "pending", createdAt: 0, firedCount: 0,
+        digest: { scope: ["ai-agents"], cutoffAt: cutoff, timeZone: "Europe/Berlin" },
+      },
+      false
+    );
+    const arg = t.promptSpy.mock.calls[0][0] as string;
+    expect(arg).toContain("no-exclusions");
+    expect(arg).toContain("do NOT pass exclusions: []");
+    expect(arg).not.toContain('"exclusions":[]');
+  });
+
+  it("leaves an ordinary task directive unchanged when the schedule has no digest metadata", async () => {
+    const t = makeBot();
+    await t.transport.say("remember this chat");
+    t.promptSpy.mockClear();
+    await t.bot.deliverFire(
+      {
+        id: "scplain", agentId: "assistant", chat: { transport: "mock", chatId: "42" },
+        title: "plain task", kind: "task", dueAt: Date.now(), wake: "normal",
+        delivery: "agent", status: "pending", createdAt: 0, firedCount: 0,
+      },
+      false
+    );
+    const arg = t.promptSpy.mock.calls[0][0] as string;
+    expect(arg).toContain("[scheduler] EXECUTE now:");
+    expect(arg).not.toContain("[digest-contract]");
+  });
+
   it("scheduled wake with an empty model output emits a missed-run receipt", async () => {
     const t = makeBot();
     await t.transport.say("remember this chat");

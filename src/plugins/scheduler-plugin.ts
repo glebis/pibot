@@ -41,7 +41,11 @@ export function schedulerPlugin(deps: SchedulerPluginDeps): InlineExtension {
           kind: Type.Optional(Type.String({ description: KINDS })),
           detail: Type.Optional(Type.String({ description: "Optional extra context included when it fires" })),
           wake: Type.Optional(Type.String({ description: '"normal" (default), "important" (fires even when the user snoozed everything), or "notify" (awareness-only: the agent composes a due-notification instead of executing)' })),
-          delivery: Type.Optional(Type.String({ description: '"direct" (default, quick ping) or "agent" (you compose the message when it fires)' })),
+          delivery: Type.Optional(Type.String({ description: '"direct" (default, quick ping) or "agent" (you compose the message when it fires)"' })),
+          digestScope: Type.Optional(Type.Array(Type.String(), { description: "Only for a scheduled research digest: the subjects the owner authorized for this occurrence. Recorded as immutable schedule metadata and forwarded to the fired turn." })),
+          digestExclusions: Type.Optional(Type.Array(Type.String(), { description: "Only for a scheduled research digest: subjects the owner explicitly excluded. Pass [] only when the owner explicitly excluded nothing; OMIT it when exclusions were never captured — coverage is then incomplete and must never be treated as []." })),
+          digestCutoffAt: Type.Optional(Type.Number({ description: "Only for a scheduled research digest: epoch ms by which results must land. Do not default this to the fire time — evidence after it is a late reply, not a new search." })),
+          digestTimeZone: Type.Optional(Type.String({ description: "Only for a scheduled research digest: IANA timezone the cutoff and occurrence identity are interpreted in, e.g. Europe/Berlin." })),
         }),
         async execute(_toolCallId, params) {
           const parsed = parseWhen(params.when);
@@ -59,6 +63,18 @@ export function schedulerPlugin(deps: SchedulerPluginDeps): InlineExtension {
               // transport "agent" and were permanently undeliverable).
               const delivery = params.delivery === "agent" || !isRoutableChat(chat) ? "agent" : "direct";
               const kind = (params.kind as never) ?? "reminder";
+              // Structured digest metadata is persisted verbatim. An OMITTED exclusion list stays
+              // omitted (never `[]`), so a fired turn can tell "nothing excluded" apart from
+              // "exclusions never captured" (bd pibot-sfsv).
+              const digest = params.digestScope !== undefined || params.digestExclusions !== undefined
+                || params.digestCutoffAt !== undefined || params.digestTimeZone !== undefined
+                ? {
+                    ...(params.digestScope !== undefined ? { scope: params.digestScope } : {}),
+                    ...(params.digestExclusions !== undefined ? { exclusions: params.digestExclusions } : {}),
+                    ...(params.digestCutoffAt !== undefined ? { cutoffAt: params.digestCutoffAt } : {}),
+                    ...(params.digestTimeZone !== undefined ? { timeZone: params.digestTimeZone } : {}),
+                  }
+                : undefined;
               const job = scheduler.create({
                 agentId,
                 chat: delivery === "direct" ? chat : { transport: "", chatId: "" },
@@ -69,6 +85,7 @@ export function schedulerPlugin(deps: SchedulerPluginDeps): InlineExtension {
                 repeat: parsed.repeat,
                 wake,
                 delivery,
+                ...(digest ? { digest } : {}),
                 cardPending: !jobIsInternal(kind),
               });
               const when = fmtWhen(job.dueAt) + (job.repeat ? " ↻" : "");

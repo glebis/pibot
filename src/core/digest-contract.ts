@@ -374,31 +374,91 @@ export function contractVerdict(
   return { view, coverage, phase, occurrenceKey: contractOccurrenceKey(contract), complete: coverage.complete };
 }
 
+export type ScopeDecision = "authorized" | "needs-authority" | "excluded";
+
+export interface ScopeCheck {
+  /**
+   * `authorized` — every requested subject is inside the recorded scope.
+   * `needs-authority` — a requested subject is outside it; a genuine owner question is required.
+   * `excluded` — the owner explicitly excluded a requested subject for this occurrence. This is a
+   * hard block BEFORE work, and it is NOT an authorization prompt: the excluded subject can never
+   * be called authorized for this occurrence.
+   */
+  decision: ScopeDecision;
+  /** true when the caller must not start the work */
+  blocked: boolean;
+  /** true only when a genuine owner authorization question can unblock it */
+  required: boolean;
+  reason: string;
+  /** requested subjects outside the authorized scope */
+  outside: string[];
+  /** requested subjects the owner explicitly excluded */
+  excluded: string[];
+}
+
 /**
  * Whether a scope question still needs the owner.
  *
  * An already-authorized scheduled scope does NOT: re-asking burns a run's deadline
  * and the answer may arrive after the task has already failed. A subject outside
  * the authorized scope DOES need authorization, so a genuine prompt is preserved.
+ * A subject the owner explicitly EXCLUDED is neither authorized nor a new question:
+ * it is forbidden for this occurrence, and the caller must stop before searching it
+ * (bd pibot-sfsv review). Exclusion wins over every other reading so an excluded
+ * subject can never be reported as "already authorized".
+ *
  * This predicate only covers research scope — it never authorizes an external or
  * irreversible action.
  */
 export function scopeConfirmationRequired(
   contract: DigestContract | undefined,
   requested: string[],
-): { required: boolean; reason: string } {
-  if (!contract) return { required: true, reason: "no authorized scope is on record" };
+): ScopeCheck {
+  const subjects = uniqueSubjects(requested);
+  if (!contract) {
+    return {
+      decision: "needs-authority",
+      blocked: true,
+      required: true,
+      reason: "no authorized scope is on record",
+      outside: subjects,
+      excluded: [],
+    };
+  }
   const authorized = new Set(contract.scope);
-  const excluded = new Set(contract.exclusions ?? []);
-  const outside = uniqueSubjects(requested).filter((subject) => !authorized.has(subject) && !excluded.has(subject));
+  const excludedSet = new Set(contract.exclusions ?? []);
+  const excluded = subjects.filter((subject) => excludedSet.has(subject));
+  const outside = subjects.filter((subject) => !authorized.has(subject) && !excludedSet.has(subject));
+  if (excluded.length) {
+    const alsoOutside = outside.length ? `; ${outside.join(", ")} is not in the authorized scope either` : "";
+    return {
+      decision: "excluded",
+      blocked: true,
+      required: false,
+      reason: `the owner excluded ${excluded.join(", ")} from this occurrence${alsoOutside}`,
+      outside,
+      excluded,
+    };
+  }
   if (outside.length) {
-    return { required: true, reason: `not in the authorized scope: ${outside.join(", ")}` };
+    return {
+      decision: "needs-authority",
+      blocked: true,
+      required: true,
+      reason: `not in the authorized scope: ${outside.join(", ")}`,
+      outside,
+      excluded: [],
+    };
   }
   return {
+    decision: "authorized",
+    blocked: false,
     required: false,
     reason: contract.authorization === "scheduled"
       ? "the scheduled scope already authorizes these subjects; do not re-confirm"
       : "the owner already authorized this scope; do not re-confirm",
+    outside: [],
+    excluded: [],
   };
 }
 
@@ -438,4 +498,89 @@ export function mergeRecorded(
     });
   }
   return [...merged.values()];
+}
+
+/**
+ * The subset of a `Schedule` row the digest contract can be derived from.
+ *
+ * `digest` is optional metadata recorded by whoever created the schedule. Its absence is
+ * meaningful: it is NOT the same as an empty exclusion list, and this module never invents one.
+ */
+export interface ScheduleContractSource {
+  /** canonical schedule id — the identity every later call must reuse */
+  id: string;
+  /** when the occurrence starts; deliberately NOT used as the result cutoff */
+  dueAt: number;
+  /** structured scope/exclusions/cutoff/timezone captured when the schedule was created */
+  digest?: {
+    scope?: string[];
+    exclusions?: string[];
+    cutoffAt?: number;
+    timeZone?: string;
+    authorizedAt?: number;
+    authorization?: DigestAuthorization;
+  };
+}
+
+/**
+ * Derive the immutable contract from a committed schedule row.
+ *
+ * Only what the schedule actually records is forwarded: the schedule id is the canonical
+ * workflow identity, an explicit `digest.cutoffAt` is the deadline, and an explicit timezone
+ * wins over the caller's committed display zone. A missing scope, cutoff, timezone or
+ * exclusion list stays missing (reported as a gap), and `dueAt` is never substituted for the
+ * cutoff — the fire time is when work starts, not when results were due.
+ */
+export function contractFromSchedule(
+  job: ScheduleContractSource,
+  opts: { timeZone?: string } = {},
+): NormalizedContract {
+  const digest = job.digest;
+  return normalizeContract({
+    workflowId: job.id,
+    ...(digest?.scope !== undefined ? { scope: digest.scope } : {}),
+    ...(digest?.exclusions !== undefined ? { exclusions: digest.exclusions } : {}),
+    cutoffAt: digest?.cutoffAt,
+    timeZone: digest?.timeZone ?? opts.timeZone,
+    ...(digest?.authorizedAt !== undefined ? { authorizedAt: digest.authorizedAt } : {}),
+    authorization: digest?.authorization ?? "scheduled",
+  });
+}
+
+/**
+ * Dispatch note that carries a scheduled digest's contract into the agent turn.
+ *
+ * Returns `undefined` for a schedule without digest metadata, so every existing task and
+ * reminder directive stays byte-identical. When metadata exists, the note forwards the
+ * occurrence identity and every recorded constraint, and says explicitly that an undeclared
+ * exclusion list must not be passed as `[]`. It cannot make a private schedule creator supply
+ * the metadata; it only ensures the committed dispatch never silently invents it.
+ */
+export function scheduledDigestBrief(
+  job: ScheduleContractSource,
+  opts: { timeZone?: string } = {},
+): string | undefined {
+  if (!job.digest) return undefined;
+  const normalized = contractFromSchedule(job, opts);
+  const lines = [
+    "[digest-contract] This scheduled occurrence carries a structured research-digest contract.",
+  ];
+  if (normalized.contract) {
+    lines.push(`[digest-contract] ${JSON.stringify({
+      workflowId: normalized.contract.workflowId,
+      occurrence: contractOccurrenceKey(normalized.contract),
+      scope: normalized.contract.scope,
+      ...(normalized.contract.exclusions !== undefined ? { exclusions: normalized.contract.exclusions } : {}),
+      cutoffAt: normalized.contract.cutoffAt,
+      timeZone: normalized.contract.timeZone,
+      authorization: normalized.contract.authorization,
+    })}`);
+    if (normalized.gaps.length) {
+      lines.push(`[digest-contract] incomplete constraints: ${normalized.gaps.map((gap) => gap.code).join(", ")}`);
+    }
+  } else {
+    lines.push(`[digest-contract] INCOMPLETE — ${normalized.gaps.map((gap) => gap.detail).join("; ")}`);
+  }
+  lines.push("[digest-contract] Pass these fields unchanged to digest_scope_check and digest_verdict; do NOT add scope, and do NOT pass exclusions: [] unless the contract declares an empty list. Call digest_scope_check before asking the owner about scope.");
+  return lines.join("\n");
 }

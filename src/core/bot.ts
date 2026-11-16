@@ -66,6 +66,7 @@ import { createLocalMethodProbe, methodBlockerSignature, validateGoalMethods, ty
 import { formatTranscriptionPlan, planTranscription, LONG_AUDIO_THRESHOLD_SEC, LONG_AUDIO_RULE } from "./transcription-policy.js";
 import { correctRelativeDateClaims } from "./relative-date-guard.js";
 import { DISPLAY_TIME_ZONE } from "./time-zone.js";
+import { scheduledDigestBrief } from "./digest-contract.js";
 import { transcriptionGuardForInstructions } from "../plugins/transcription-exec-guard-plugin.js";
 import { DEFAULT_EXEC_ALLOWLIST } from "../plugins/exec-plugin.js";
 import { bumpWidgetDemoState, buildWidgetDemoHtml, initialWidgetDemoState, parseWidgetDemoState, widgetRequestOk, widgetHtmlWithinCaps, WIDGET_DEMO_COOLDOWN_MS, type WidgetQueryEvent } from "./widgets.js";
@@ -3732,7 +3733,12 @@ export class PiBot implements HeartbeatHost {
           const directive = workItem
             ? `[scheduler] EXECUTE now: “${job.title}” — ${job.detail ?? "(no detail)"}. Run the actual work this turn (delegations included). Do NOT merely announce that the item is due: when done (or blocked), push the outcome to this chat yourself — completed / blocked / failed + a one-line why.`
             : `[scheduler] It's time for “${job.title}”${job.detail ? ` — ${job.detail}` : ""}. Compose a short, natural message telling the user this is due now${snoozed ? " (it fired during their snooze — acknowledge that lightly)" : ""}.`;
-          await this.promptAgent(t, chatId, job.agentId, directive);
+          // A scheduled digest carries its authorized contract as structured schedule metadata.
+          // Forward it verbatim (bd pibot-sfsv) so delegation, a timeout and a late reply all name
+          // the SAME occurrence. Jobs without metadata are unchanged, and an omitted exclusion
+          // list is never turned into [] here.
+          const digestBrief = workItem ? scheduledDigestBrief(job, { timeZone: DISPLAY_TIME_ZONE }) : undefined;
+          await this.promptAgent(t, chatId, job.agentId, digestBrief ? `${directive}\n\n${digestBrief}` : directive);
           await this.scheduledTurnReceipt(t, ck, chatId, job);
           return;
         }

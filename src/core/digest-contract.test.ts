@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   contractFingerprint,
+  contractFromSchedule,
   contractOccurrenceKey,
   contractPhase,
   contractVerdict,
@@ -8,6 +9,7 @@ import {
   isDuplicateSummary,
   mergeRecorded,
   normalizeContract,
+  scheduledDigestBrief,
   scopeConfirmationRequired,
   uniqueSubjects,
   type DigestContract,
@@ -266,23 +268,183 @@ describe("contractVerdict — no THIN or DROP without proven coverage", () => {
 describe("scopeConfirmationRequired — preserve genuine authorization prompts", () => {
   it("does not ask the owner to reconfirm an already authorized scheduled scope", () => {
     const check = scopeConfirmationRequired(contract(), ["ai-agents", "local-llms"]);
+    expect(check.decision).toBe("authorized");
     expect(check.required).toBe(false);
+    expect(check.blocked).toBe(false);
     expect(check.reason).toContain("do not re-confirm");
   });
 
   it("still requires authorization for a subject outside the scope", () => {
     const check = scopeConfirmationRequired(contract(), ["ai-agents", "brand-new-topic"]);
+    expect(check.decision).toBe("needs-authority");
     expect(check.required).toBe(true);
+    expect(check.blocked).toBe(true);
     expect(check.reason).toContain("brand-new-topic");
   });
 
-  it("does not treat an excluded subject as a new authorization request", () => {
-    const check = scopeConfirmationRequired(contract({ exclusions: ["crypto"] }), ["ai-agents", "crypto"]);
+  it("blocks an exclusion-only request instead of calling it authorized", () => {
+    const check = scopeConfirmationRequired(contract({ exclusions: ["ads"] }), ["ads"]);
+    expect(check.decision).toBe("excluded");
+    expect(check.blocked).toBe(true);
     expect(check.required).toBe(false);
+    expect(check.excluded).toEqual(["ads"]);
+    expect(check.reason).toContain("excluded");
+    expect(check.reason).not.toContain("already authorizes");
+  });
+
+  it("blocks a mixed authorized+excluded request before work without asking to reconfirm", () => {
+    const check = scopeConfirmationRequired(contract({ exclusions: ["ads"] }), ["ai-agents", "ads"]);
+    expect(check.decision).toBe("excluded");
+    expect(check.blocked).toBe(true);
+    expect(check.required).toBe(false);
+    expect(check.excluded).toEqual(["ads"]);
+    expect(check.outside).toEqual([]);
+    expect(check.reason).not.toContain("already authorizes");
   });
 
   it("requires authorization when no scope is on record", () => {
-    expect(scopeConfirmationRequired(undefined, ["anything"]).required).toBe(true);
+    const check = scopeConfirmationRequired(undefined, ["anything"]);
+    expect(check.decision).toBe("needs-authority");
+    expect(check.required).toBe(true);
+    expect(check.blocked).toBe(true);
+  });
+});
+
+describe("immutable contract — the caller's input is never rewritten", () => {
+  it("does not mutate the contract input while normalizing", () => {
+    const input = {
+      workflowId: " sc_igkw5m ",
+      scope: ["  ai-agents ", "ai-agents", "local-llms"],
+      exclusions: ["crypto"],
+      cutoffAt: CUTOFF,
+      timeZone: CET,
+      authorizedAt: 1,
+      authorization: "scheduled" as const,
+    };
+    const snapshot = structuredClone(input);
+    normalizeContract(input);
+    expect(input).toEqual(snapshot);
+  });
+
+  it("does not mutate recorded or incoming entries while merging a late reply", () => {
+    const recorded = [s("a", "completed", 3), s("b", "running")];
+    const incoming = [{ subject: "a", state: "completed" as const, qualified: 0 }];
+    const recordedSnapshot = structuredClone(recorded);
+    const incomingSnapshot = structuredClone(incoming);
+    mergeRecorded(recorded, incoming);
+    expect(recorded).toEqual(recordedSnapshot);
+    expect(incoming).toEqual(incomingSnapshot);
+  });
+
+  it("does not mutate the recorded subjects while evaluating coverage or a verdict", () => {
+    const subjects = [s("ai-agents", "completed", 2), s("local-llms", "running")];
+    const snapshot = structuredClone(subjects);
+    evaluateCoverage(contract(), subjects);
+    contractVerdict(contract(), subjects);
+    expect(subjects).toEqual(snapshot);
+  });
+});
+
+describe("contractFromSchedule — derive only what the committed schedule records", () => {
+  const job = {
+    id: "sc_igkw5m",
+    dueAt: CUTOFF + 3_600_000,
+    digest: {
+      scope: ["ai-agents", "local-llms"],
+      exclusions: ["crypto-noise"],
+      cutoffAt: CUTOFF + 8 * 60_000,
+      timeZone: CET,
+    },
+  };
+
+  it("uses the schedule id as workflow identity and the explicit cutoff, never the fire time", () => {
+    const n = contractFromSchedule(job);
+    expect(n.contract).toMatchObject({
+      workflowId: "sc_igkw5m",
+      scope: ["ai-agents", "local-llms"],
+      exclusions: ["crypto-noise"],
+      cutoffAt: CUTOFF + 8 * 60_000,
+      timeZone: CET,
+      authorization: "scheduled",
+    });
+    expect(contractOccurrenceKey(n.contract!)).toBe("sc_igkw5m@2026-11-15");
+  });
+
+  it("does not turn an omitted exclusion list into []", () => {
+    const n = contractFromSchedule({
+      id: "sc_igkw5m",
+      dueAt: CUTOFF,
+      digest: { scope: ["ai-agents"], cutoffAt: CUTOFF, timeZone: CET },
+    });
+    expect(n.contract?.exclusions).toBeUndefined();
+    expect(Object.prototype.hasOwnProperty.call(n.contract!, "exclusions")).toBe(false);
+    expect(n.gaps.map((gap) => gap.code)).toContain("no-exclusions");
+  });
+
+  it("keeps an explicit empty exclusion list as the owner's decision", () => {
+    const n = contractFromSchedule({
+      id: "sc_igkw5m",
+      dueAt: CUTOFF,
+      digest: { scope: ["ai-agents"], exclusions: [], cutoffAt: CUTOFF, timeZone: CET },
+    });
+    expect(n.contract?.exclusions).toEqual([]);
+    expect(n.gaps).toEqual([]);
+  });
+
+  it("does not invent a cutoff from dueAt or a timezone from nothing", () => {
+    const noCutoff = contractFromSchedule({
+      id: "w",
+      dueAt: CUTOFF,
+      digest: { scope: ["a"], exclusions: [], timeZone: CET },
+    });
+    expect(noCutoff.contract).toBeUndefined();
+    expect(noCutoff.gaps.map((gap) => gap.code)).toContain("no-cutoff");
+
+    const noZone = contractFromSchedule({
+      id: "w",
+      dueAt: CUTOFF,
+      digest: { scope: ["a"], exclusions: [], cutoffAt: CUTOFF },
+    });
+    expect(noZone.contract).toBeUndefined();
+    expect(noZone.gaps.map((gap) => gap.code)).toContain("no-timezone");
+  });
+
+  it("accepts the caller's committed display zone when the schedule records none", () => {
+    const n = contractFromSchedule(
+      { id: "w", dueAt: CUTOFF, digest: { scope: ["a"], exclusions: [], cutoffAt: CUTOFF } },
+      { timeZone: CET },
+    );
+    expect(n.contract?.timeZone).toBe(CET);
+  });
+});
+
+describe("scheduledDigestBrief — forward the contract without inventing constraints", () => {
+  it("is absent for an ordinary schedule, leaving the directive unchanged", () => {
+    expect(scheduledDigestBrief({ id: "sc_plain", dueAt: CUTOFF })).toBeUndefined();
+  });
+
+  it("forwards identity, scope, cutoff and timezone verbatim", () => {
+    const brief = scheduledDigestBrief({
+      id: "sc_igkw5m",
+      dueAt: CUTOFF,
+      digest: { scope: ["ai-agents"], exclusions: ["ads"], cutoffAt: CUTOFF + 8 * 60_000, timeZone: CET },
+    });
+    expect(brief).toContain('"workflowId":"sc_igkw5m"');
+    expect(brief).toContain('"scope":["ai-agents"]');
+    expect(brief).toContain('"exclusions":["ads"]');
+    expect(brief).toContain('"timeZone":"Europe/Berlin"');
+    expect(brief).toContain("Pass these fields unchanged");
+  });
+
+  it("names a missing exclusion list instead of passing an empty one", () => {
+    const brief = scheduledDigestBrief({
+      id: "sc_igkw5m",
+      dueAt: CUTOFF,
+      digest: { scope: ["ai-agents"], cutoffAt: CUTOFF + 8 * 60_000, timeZone: CET },
+    });
+    expect(brief).toContain("no-exclusions");
+    expect(brief).not.toContain('"exclusions":[]');
+    expect(brief).toContain("do NOT pass exclusions: []");
   });
 });
 
