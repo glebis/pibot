@@ -401,6 +401,21 @@ describe("publication approval scope (bd pibot-dkpg)", () => {
     expect(worker.get(captured.id)?.state).toBe("revoked");
   });
 
+  it("persists the authorizing approval version when an existing intent is reused", () => {
+    const filePath = file();
+    const first = new PublicationLedger({ file: filePath });
+    first.recordApproval({ canonicalSource: CANONICAL, contentVersion: "v1", destinations: [THREADS, X], approvalRef: "owner:581902" });
+    const intent = first.commitIntent(xPost(), { approvalRef: "owner:581902" });
+    first.recordApproval({ canonicalSource: CANONICAL, contentVersion: "v1", destinations: [THREADS, X], approvalRef: "owner:581907" });
+
+    const again = first.commitIntent(xPost(), { approvalRef: "owner:581907" });
+    expect(again.action).toBe("submit");
+    expect(again.record?.approvalVersion).toBe(2);
+
+    const reopened = new PublicationLedger({ file: filePath });
+    expect(reopened.get(intent.id)).toMatchObject({ state: "intent", approvalVersion: 2, attempts: 0 });
+  });
+
   it("lets an explicitly approved new content version replace a revoked, never-submitted one", () => {
     const ledger = new PublicationLedger();
     ledger.recordApproval({ canonicalSource: CANONICAL, contentVersion: "v1", destinations: [THREADS], approvalRef: "owner:581902" });

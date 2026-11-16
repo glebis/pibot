@@ -372,6 +372,11 @@ export class PublicationLedger {
    * covers become `revoked` (durably, before any later submit attempt). Intents that already
    * entered a submit are never rewritten — they keep their real state and are tagged with the
    * superseding sequence.
+   *
+   * TRUSTED BOUNDARY: call this only from the owner-decision intake, never from the executing
+   * child. The ledger cannot authenticate the caller, so a stale child that re-records a
+   * broader scope would supersede the owner's restriction; `approvalRef` must be the
+   * authenticated owner message/decision id.
    */
   recordApproval(input: PublicationApprovalInput): PublicationApproval {
     return this.withLock(() => this.recordApprovalLocked(input));
@@ -495,7 +500,11 @@ export class PublicationLedger {
       }
       // state === "intent": a previous caller wrote intent but never submitted (crash before
       // the click). Reuse the SAME intent; no duplicate row and no duplicate submit.
-      if (scope) existing.approvalVersion = scope.sequence;
+      if (scope && existing.approvalVersion !== scope.sequence) {
+        existing.approvalVersion = scope.sequence;
+        existing.updatedAt = now;
+        this.persist();
+      }
       return { id, action: "submit", record: { ...existing } };
     }
 

@@ -109,7 +109,7 @@ Audit of the original ledgers found these real gaps, all fixed in this branch:
    version could not replace an old never-submitted sibling. Revoked/failed siblings no longer
    block an explicitly approved version; published/submitting/unknown siblings still do.
 
-New targeted tests in `src/core/publication-ledger.test.ts` (28 total in the file) cover: stale
+New targeted tests in `src/core/publication-ledger.test.ts` (29 total in the file) cover: stale
 both-platform child vs newer Threads-only; revocation across restart; restriction between intent
 and final submit; version/media/destination recheck; concurrent submitters in one process and
 across separate instances; pre-restriction submission timing; published-before-restriction;
@@ -125,6 +125,10 @@ The skill must use one stable `file` path and perform these calls in order, per 
    approvalRef, note? })`. `canonicalSource` is the stable brief/decision id, `contentVersion`
    hashes the exact composer text, `mediaVersion` hashes the exact rendered media, and
    `destinations` is the exact approved platform/account set. A newer approval replaces the scope.
+   This is a **trusted owner-decision boundary**: only the intake that observes the owner's
+   authenticated message may call it. The ledger cannot authenticate its caller, so an executing
+   child must never call `recordApproval` — a stale child recording a broader scope would itself
+   supersede the owner's restriction. `approvalRef` must be the authenticated owner message id.
 2. Before composing → `commitIntent({platform, account, canonicalSource, contentVersion,
    mediaVersion?}, {approvalRef, composerReadback})`. Proceed **only** on `action === "submit"`;
    on `suppress`/`review`, stop and report `reason`, never click.
@@ -174,10 +178,10 @@ Activation and live verification remain the owner's call; this is source + local
 
 | Check | Result |
 | --- | --- |
-| `npm test -- --configLoader runner` | 165 files, 3344 tests passed (16 Nov re-run) |
+| `npm test -- --configLoader runner` | 165 files, 3345 tests passed (16 Nov re-run) |
 | `npm run typecheck` | passed (`tsc --noEmit`, no errors) |
 | `git diff --check` | passed (no whitespace errors) |
-| Targeted new suites | `publication-ledger.test.ts` — 28 passed; `media-geometry.test.ts` — 15 passed |
+| Targeted new suites | `publication-ledger.test.ts` — 29 passed; `media-geometry.test.ts` — 15 passed |
 | Targeted affected suites | `task-ledger.test.ts`, `tasks-plugin.test.ts` — 98 passed; `bot.test.ts` — 236 passed |
 
 Dependencies were installed only in this worktree from the existing lockfile
