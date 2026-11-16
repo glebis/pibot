@@ -137,8 +137,11 @@ The skill must use one stable `file` path and perform these calls in order, per 
 4. Click exactly once, then record: post id/url → `markPublished`; accepted/queued acknowledgement
    → `markAccepted`; timeout/ambiguous → `markUnconfirmed`. Never a second click, compensation
    delete, or changed-text retry.
-5. A later visible post → `reconcile(id, {found, postId, url})` read-only within the bound.
-   `found:false` never means "not sent".
+5. A later visible post → bounded read-only reconciliation **claimed before the read**:
+   `const claim = reserveReconcile(id)`; only if `claim` is defined, perform the GET and call
+   `completeReconcile(claim, {found, postId, url})` (or use `reconcileReserved(id, readFn)`).
+   `found:false` never means "not sent". `reconcileBudget(id)` is an advisory status view only and
+   must not gate a read.
 6. On restart, a `submitting` row loads as `unknown`: reconcile, do not repost.
 7. Historical posts → `recordHistorical` with a real receipt or explicit `verified:false`.
 
@@ -178,10 +181,10 @@ Activation and live verification remain the owner's call; this is source + local
 
 | Check | Result |
 | --- | --- |
-| `npm test -- --configLoader runner` | 166 files, 3364 tests passed (16 Nov, after findings 1–4) |
+| `npm test -- --configLoader runner` | full suite 166 files / 3364 tests passed on the previous pass; this follow-up ran the focused suites below only (supervisor runs the full suite serially) |
 | `npm run typecheck` | passed (`tsc --noEmit`, no errors) |
 | `git diff --check` | passed (no whitespace errors) |
-| Targeted new suites | `publication-ledger.test.ts` — 40 passed; `publication-ledger-init.test.ts` — 8 passed (new); `media-geometry.test.ts` — 15 passed |
+| Targeted new suites | `publication-ledger.test.ts` — 47 passed (incl. “atomic reconciliation reservation (dkpg P2)”); `publication-ledger-init.test.ts` — 8 passed; `media-geometry.test.ts` — 15 passed |
 | Targeted affected suites | `task-ledger.test.ts`, `tasks-plugin.test.ts` — 98 passed; `bot.test.ts` — 236 passed |
 
 The 8-test init suite spawns real `tsx` child processes (no network); it is the deterministic
@@ -261,15 +264,34 @@ real receipt). A later explicit non-empty approval can re-authorize.
   “a later explicit approval can still re-authorize after a cancel-all”. All three fail against
   the audited `throw` on empty destinations.
 
-### 4 (P2) — reconciliation bound only changed the error — **fixed**
-The bound was applied after incrementing, so repeated calls kept counting and a caller still had
-a reason to read. Now the budget is checked **before** the counter/read: an exhausted record is
-not incremented again, gets a durable `reconcileExhausted` marker and a truthful manual-review
-error with no automatic reset. `reconcileBudget(id)` lets a caller test the bound before doing the
-read; it reads committed state from disk when a file is configured.
-- Tests: “refuses the read past the budget instead of only changing the message”, “keeps the
-  exhausted state across restart and never resets it automatically”. Both fail against the
-  audited increment-before-check behavior.
+### 4 (P2) — reconciliation bound only changed the error — **fixed again after re-audit**
+First pass moved the budget check before the counter inside `reconcile`, but `reconcileBudget` was
+still only a read-only peek: two instances with `maxAttempts: 1` both saw `allowed: true`, both
+ran the external read, and each then counted one attempt (last writer wins), so two reads happened.
+
+Now the attempt is claimed atomically BEFORE any read:
+- `reserveReconcile(id, {maxAttempts?})` runs under the cross-process lock, re-reads committed
+  state, checks the durable budget, increments `reconcileAttempts`, appends a random
+  `reconcileReservations` token, and persists — then returns `undefined` if the record is missing,
+  not `unknown`, or out of budget. The last allowed attempt flips `reconcileExhausted` at
+  reservation time.
+- `completeReconcile(reservation, observed)` refuses (returns `undefined`) unless that exact token
+  is outstanding, so a caller cannot read first and count afterwards. `found:true` requires the
+  observed id/url; `found:false` stays `unknown`.
+- `reconcileReserved(id, readFn)` is the callback-gated wrapper; if `readFn` throws, the attempt
+  stays consumed (a failed/crashed read is never silently re-armed).
+- A reservation left by a crash is inert: the attempt stays spent, `exhausted` persists across
+  restart, and no later `reserveReconcile` re-arms it. Bounded read-only reconciliation still never
+  authorizes a submit.
+- `reconcileBudget` remains as an advisory status view only; the receipt's adapter contract now
+  requires `reserveReconcile` before the GET.
+- Tests in `src/core/publication-ledger.test.ts` (describe “atomic reconciliation reservation
+  (dkpg P2)”): two instances with max 1 → exactly one read callback; concurrent callers in one
+  process → one read; crash after reservation consumes the attempt and survives restart; a reader
+  that throws consumes the attempt; restart preserves the reserved attempt/exhaustion; absent or
+  non-`unknown` operations and forged tokens are refused; explicit revocation blocks reconciliation
+  while a superseded in-flight `unknown` still reads read-only and cannot submit. The two earlier
+  bounded-reconciliation fixtures still pass, now through the reserve→complete path.
 
 ### 5 — exact external Post click — **rejected as an in-repo enforcement point; boundary documented**
 There is no social publisher in this repository. The real Post click is produced by the external
@@ -289,10 +311,13 @@ neither opened nor modified.
   snapshot; I did not read, compare or reconcile them, and this branch changes none of them in this
   pass. All work here is confined to `publication-ledger.ts`, its two test files and one fixture.
 - `PublicationApproval` gained optional `revokedAll`; `PublicationRecord` gained optional
-  `reconcileExhausted`; `PublicationLedgerInput.destinations` now accepts `[]`. All existing
-  callers pass a non-empty list, so no other module is affected.
-- `reconcile` semantics tightened: an over-budget call no longer increments the counter. A caller
-  that relied on the increment to count its own reads must use `reconcileBudget`.
+  `reconcileExhausted` and `reconcileReservations`; `PublicationLedgerInput.destinations` now
+  accepts `[]`. All existing callers pass a non-empty list, so no other module is affected.
+- Reconciliation API changed: the old `reconcile(id, observed)` (read first, count afterwards) is
+  replaced by `reserveReconcile` → external GET → `completeReconcile`, plus the callback wrapper
+  `reconcileReserved`. A completion without an outstanding reservation is refused.
+  `reconcileBudget` is now advisory only and must not gate a read. There are no other in-repo
+  callers, so nothing else needs updating.
 
 ### Verification plan (owner/supervisor, after authorization)
 1. Wire the external posting skill to the contract above against a dedicated test ledger file.
@@ -302,6 +327,6 @@ neither opened nor modified.
 4. Confirm the ledger file is owner-only (0600) and the lock is released after each step.
 5. Only then treat the live duplicate-publication incident as mitigated; record the actual
    platform post ids in the ledger rather than inferring them from profile history.
-6. Confirm the skill calls `reconcileBudget(id)` before each read-only reconciliation and stops
-   when `allowed` is false (finding 4), and uses `destinations: []` for a cancel-all decision
-   rather than deleting the ledger (finding 3).
+6. Confirm the skill calls `reserveReconcile(id)` before each read-only GET, performs the GET only
+   when a claim is returned, and records the result with `completeReconcile` (finding 4). It uses
+   `destinations: []` for a cancel-all decision rather than deleting the ledger (finding 3).

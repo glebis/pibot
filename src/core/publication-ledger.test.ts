@@ -11,6 +11,22 @@ const identity = (contentVersion = "v1"): PublicationIdentity => ({
   contentVersion,
 });
 
+/**
+ * Synchronous reserve-then-complete, standing in for the external adapter's two-step call. The
+ * reservation (and its consumed attempt) happens BEFORE `completeReconcile`, exactly like the
+ * real read-only adapter, so the budget tests exercise the production ordering.
+ */
+function reconcileNow(
+  ledger: PublicationLedger,
+  id: string,
+  observed: { found: boolean; postId?: string; url?: string },
+  opts: { maxAttempts?: number } = {},
+) {
+  const reservation = ledger.reserveReconcile(id, opts);
+  if (!reservation) return ledger.get(id);
+  return ledger.completeReconcile(reservation, observed);
+}
+
 describe("publication intent ledger (bd pibot-0xpf.9)", () => {
   const dirs: string[] = [];
   const file = () => {
@@ -62,7 +78,7 @@ describe("publication intent ledger (bd pibot-0xpf.9)", () => {
     expect(ledger.markUnconfirmed(d.id, "click timed out; no navigation observed")?.state).toBe("unknown");
 
     // Propagation lag: a read-only reconciliation does not see it yet.
-    const reconciled = ledger.reconcile(d.id, { found: false });
+    const reconciled = reconcileNow(ledger, d.id, { found: false });
     expect(reconciled?.state).toBe("unknown");
     expect(reconciled?.error).toContain("does not prove it was not sent");
     expect(reconciled?.confirmed).toBeUndefined();
@@ -91,7 +107,7 @@ describe("publication intent ledger (bd pibot-0xpf.9)", () => {
     const d = ledger.commitIntent(identity());
     ledger.beginSubmit(d.id);
     ledger.markUnconfirmed(d.id, "timeout after click");
-    const found = ledger.reconcile(d.id, { found: true, postId: "17900000000000009", url: "https://threads.net/p/9" });
+    const found = reconcileNow(ledger, d.id, { found: true, postId: "17900000000000009", url: "https://threads.net/p/9" });
     expect(found).toMatchObject({
       state: "published",
       confirmed: { postId: "17900000000000009", url: "https://threads.net/p/9", evidence: "readback" },
@@ -273,7 +289,7 @@ describe("publication approval scope (bd pibot-dkpg)", () => {
     // Already submitted: not revoked, not rewritten as "not sent".
     expect(ledger.get(x.id)).toMatchObject({ state: "submitting", attempts: 1, scopeSupersededBy: 2 });
     expect(ledger.markUnconfirmed(x.id, "click timed out after submit")?.state).toBe("unknown");
-    expect(ledger.reconcile(x.id, { found: false })?.state).toBe("unknown");
+    expect(reconcileNow(ledger, x.id, { found: false })?.state).toBe("unknown");
     const again = ledger.commitIntent(xPost());
     expect(again.action).toBe("review");
     expect(again.reason).toContain("before a later restriction");
@@ -460,7 +476,7 @@ describe("publication approval scope (bd pibot-dkpg)", () => {
     expect(ledger.commitIntent(threadsPost()).action).toBe("review");
     expect(ledger.beginSubmit(intent.id)).toBe(false);
 
-    const confirmed = ledger.reconcile(intent.id, { found: true, postId: "17900000000000013" });
+    const confirmed = reconcileNow(ledger, intent.id, { found: true, postId: "17900000000000013" });
     expect(confirmed).toMatchObject({ state: "published", confirmed: { postId: "17900000000000013", evidence: "readback" } });
   });
 });
@@ -489,10 +505,10 @@ describe("publication ledger durability guards (bd pibot-dkpg)", () => {
     ledger.beginSubmit(intent.id);
     ledger.markUnconfirmed(intent.id, "timeout after click");
 
-    const first = ledger.reconcile(intent.id, { found: false });
+    const first = reconcileNow(ledger, intent.id, { found: false });
     expect(first?.state).toBe("unknown");
     expect(first?.error).toContain("does not prove it was not sent");
-    const second = ledger.reconcile(intent.id, { found: false });
+    const second = reconcileNow(ledger, intent.id, { found: false });
     expect(second?.state).toBe("unknown");
     expect(second?.error).toContain("budget exhausted");
     expect(second?.reconcileAttempts).toBe(2);
@@ -672,7 +688,7 @@ describe("explicit cancel-all revocation (dkpg finding 3)", () => {
     });
     expect(ledger.get(threads.id)).toMatchObject({ state: "unknown", attempts: 1, scopeSupersededBy: 2 });
     // Reconciliation is still allowed for the in-flight record; no new submit is.
-    expect(ledger.reconcile(threads.id, { found: true, postId: "17900000000000032" })?.state).toBe("published");
+    expect(reconcileNow(ledger, threads.id, { found: true, postId: "17900000000000032" })?.state).toBe("published");
     expect(ledger.beginSubmit(threads.id)).toBe(false);
   });
 
@@ -698,17 +714,19 @@ describe("bounded reconciliation actually stops reading (dkpg finding 4)", () =>
     ledger.markUnconfirmed(intent.id, "timeout");
 
     expect(ledger.reconcileBudget(intent.id)).toMatchObject({ allowed: true, attempts: 0, maxAttempts: 2, exhausted: false });
-    ledger.reconcile(intent.id, { found: false });
+    reconcileNow(ledger, intent.id, { found: false });
     expect(ledger.reconcileBudget(intent.id)).toMatchObject({ allowed: true, attempts: 1 });
-    ledger.reconcile(intent.id, { found: false });
+    reconcileNow(ledger, intent.id, { found: false });
     // Budget is now spent: the predicate refuses BEFORE any further read.
     expect(ledger.reconcileBudget(intent.id)).toMatchObject({ allowed: false, attempts: 2, exhausted: true });
 
-    // Calling reconcile anyway must not increase the counter or perform another "read".
-    const blocked = ledger.reconcile(intent.id, { found: false });
+    // Reserving anyway must not increase the counter or perform another "read".
+    expect(ledger.reserveReconcile(intent.id)).toBeUndefined();
+    const blocked = ledger.get(intent.id);
     expect(blocked).toMatchObject({ state: "unknown", reconcileAttempts: 2, reconcileExhausted: true });
     expect(blocked?.error).toContain("budget exhausted");
-    expect(ledger.reconcile(intent.id, { found: false })?.reconcileAttempts).toBe(2);
+    expect(ledger.reserveReconcile(intent.id)).toBeUndefined();
+    expect(ledger.get(intent.id)?.reconcileAttempts).toBe(2);
   });
 
   it("keeps the exhausted state across restart and never resets it automatically", () => {
@@ -717,14 +735,184 @@ describe("bounded reconciliation actually stops reading (dkpg finding 4)", () =>
     const intent = first.commitIntent(xPost());
     first.beginSubmit(intent.id);
     first.markUnconfirmed(intent.id, "timeout");
-    first.reconcile(intent.id, { found: false });
+    reconcileNow(first, intent.id, { found: false });
     expect(first.reconcileBudget(intent.id)).toMatchObject({ allowed: false, exhausted: true });
 
     const reopened = new PublicationLedger({ file: filePath, maxReconcileAttempts: 1 });
     expect(reopened.reconcileBudget(intent.id)).toMatchObject({ allowed: false, exhausted: true, attempts: 1 });
-    expect(reopened.reconcile(intent.id, { found: false })?.reconcileAttempts).toBe(1);
+    expect(reconcileNow(reopened, intent.id, { found: false })?.reconcileAttempts).toBe(1);
     // A raised budget does not resurrect reads by itself; the durable exhaustion marker wins.
     expect(reopened.reconcileBudget(intent.id, { maxAttempts: 99 })).toMatchObject({ allowed: false, exhausted: true });
     expect(reopened.beginSubmit(intent.id)).toBe(false);
+  });
+});
+
+// ─── Atomic reconciliation reservation (dkpg P2 follow-up) ────────────────────
+//
+// The audited `reconcileBudget` was a read-only check: two instances with `maxAttempts: 1` both
+// saw `allowed: true`, both performed the external read, and only then counted one attempt each.
+// The fix persists the attempt and a reservation token under the cross-process lock BEFORE any
+// callback, and completion requires that token.
+
+describe("atomic reconciliation reservation (dkpg P2)", () => {
+  const seededUnknown = (file: string, maxReconcileAttempts = 1) => {
+    const ledger = new PublicationLedger({ file, maxReconcileAttempts });
+    const intent = ledger.commitIntent(xPost());
+    ledger.beginSubmit(intent.id);
+    ledger.markUnconfirmed(intent.id, "timeout after click");
+    return { ledger, id: intent.id };
+  };
+
+  it("two instances with max 1 perform exactly one read callback", async () => {
+    const file = path.join(testTmpDir("pibot-publication-reserve-"), "publications.json");
+    const { id } = seededUnknown(file, 1);
+    const a = new PublicationLedger({ file, maxReconcileAttempts: 1 });
+    const b = new PublicationLedger({ file, maxReconcileAttempts: 1 });
+    let reads = 0;
+
+    const observed = { found: false };
+    const [fromA, fromB] = await Promise.all([
+      a.reconcileReserved(id, () => {
+        reads += 1;
+        return observed;
+      }),
+      b.reconcileReserved(id, () => {
+        reads += 1;
+        return observed;
+      }),
+    ]);
+
+    expect(reads).toBe(1);
+    // The losing instance never read and got the committed record (still unknown, attempt spent).
+    expect(fromA?.reconcileAttempts).toBe(1);
+    expect(fromB?.reconcileAttempts).toBe(1);
+    expect(a.get(id)).toMatchObject({ state: "unknown", reconcileAttempts: 1, reconcileExhausted: true });
+  });
+
+  it("concurrent callers in one process perform exactly one read", async () => {
+    const ledger = new PublicationLedger({ maxReconcileAttempts: 1 });
+    const intent = ledger.commitIntent(xPost());
+    ledger.beginSubmit(intent.id);
+    ledger.markUnconfirmed(intent.id, "timeout");
+    let reads = 0;
+
+    await Promise.all([
+      ledger.reconcileReserved(intent.id, () => {
+        reads += 1;
+        return { found: false };
+      }),
+      ledger.reconcileReserved(intent.id, () => {
+        reads += 1;
+        return { found: false };
+      }),
+      ledger.reconcileReserved(intent.id, () => {
+        reads += 1;
+        return { found: false };
+      }),
+    ]);
+
+    expect(reads).toBe(1);
+    expect(ledger.get(intent.id)?.reconcileAttempts).toBe(1);
+  });
+
+  it("a crash after reservation consumes the attempt and never silently re-arms", () => {
+    const file = path.join(testTmpDir("pibot-publication-reserve-crash-"), "publications.json");
+    const { ledger, id } = seededUnknown(file, 1);
+
+    // Reserve, then "crash" before the read result is recorded.
+    const reservation = ledger.reserveReconcile(id);
+    expect(reservation).toMatchObject({ id, attempt: 1, maxAttempts: 1 });
+    expect(ledger.get(id)).toMatchObject({ state: "unknown", reconcileAttempts: 1, reconcileExhausted: true });
+
+    const restarted = new PublicationLedger({ file, maxReconcileAttempts: 1 });
+    expect(restarted.get(id)).toMatchObject({ state: "unknown", reconcileAttempts: 1, reconcileExhausted: true });
+    expect(restarted.reserveReconcile(id)).toBeUndefined();
+    // The crashed attempt is not re-armed as a fresh read even though the row is still unknown.
+    expect(restarted.reconcileBudget(id)).toMatchObject({ allowed: false, attempts: 1, exhausted: true });
+  });
+
+  it("a reader that throws leaves the attempt spent instead of re-arming it", async () => {
+    const file = path.join(testTmpDir("pibot-publication-reserve-throw-"), "publications.json");
+    const { ledger, id } = seededUnknown(file, 1);
+
+    await expect(
+      ledger.reconcileReserved(id, () => {
+        throw new Error("profile GET failed");
+      }),
+    ).rejects.toThrow(/profile GET failed/);
+
+    expect(ledger.get(id)).toMatchObject({ state: "unknown", reconcileAttempts: 1, reconcileExhausted: true });
+    expect(ledger.reserveReconcile(id)).toBeUndefined();
+  });
+
+  it("restart preserves the reserved attempt and exhaustion", () => {
+    const file = path.join(testTmpDir("pibot-publication-reserve-restart-"), "publications.json");
+    const first = new PublicationLedger({ file, maxReconcileAttempts: 2 });
+    const intent = first.commitIntent(xPost());
+    first.beginSubmit(intent.id);
+    first.markUnconfirmed(intent.id, "timeout");
+    first.reserveReconcile(intent.id); // process dies mid-read; one of two attempts spent
+
+    const restarted = new PublicationLedger({ file, maxReconcileAttempts: 2 });
+    expect(restarted.get(intent.id)).toMatchObject({ state: "unknown", reconcileAttempts: 1 });
+    expect(restarted.reconcileBudget(intent.id)).toMatchObject({ allowed: true, attempts: 1 });
+    // Only one bounded read remains after the crash; it is not a fresh budget.
+    const reservation = restarted.reserveReconcile(intent.id);
+    expect(reservation?.attempt).toBe(2);
+    restarted.completeReconcile(reservation!, { found: false });
+    expect(restarted.get(intent.id)).toMatchObject({ reconcileAttempts: 2, reconcileExhausted: true });
+    expect(restarted.reserveReconcile(intent.id)).toBeUndefined();
+    expect(restarted.beginSubmit(intent.id)).toBe(false);
+  });
+
+  it("refuses to reserve an unknown operation or a non-unknown state, and refuses an unclaimed completion", () => {
+    const ledger = new PublicationLedger();
+    expect(ledger.reserveReconcile("does-not-exist")).toBeUndefined();
+
+    const intent = ledger.commitIntent(xPost());
+    // Still `intent`: there is nothing to reconcile before the submit.
+    expect(ledger.reserveReconcile(intent.id)).toBeUndefined();
+    ledger.beginSubmit(intent.id);
+    ledger.markPublished(intent.id, { postId: "17900000000000042" });
+    expect(ledger.reserveReconcile(intent.id)).toBeUndefined();
+
+    // A forged/completed-elsewhere token cannot record a result.
+    expect(
+      ledger.completeReconcile(
+        { id: intent.id, token: "not-a-real-token", at: 0, attempt: 1, maxAttempts: 1 },
+        { found: true, postId: "17900000000000043" },
+      ),
+    ).toBeUndefined();
+    expect(ledger.get(intent.id)).toMatchObject({ state: "published", confirmed: { postId: "17900000000000042" } });
+  });
+
+  it("an explicit revocation blocks reconciliation and cannot be re-armed by a reservation", () => {
+    const ledger = new PublicationLedger();
+    ledger.recordApproval({ canonicalSource: CANONICAL, contentVersion: "v1", destinations: [THREADS], approvalRef: "owner:1" });
+    const intent = ledger.commitIntent(threadsPost("v1"));
+    expect(intent.action).toBe("submit");
+
+    // Owner cancels every destination before anything was submitted.
+    ledger.recordApproval({ canonicalSource: CANONICAL, contentVersion: "v1", destinations: [], approvalRef: "owner:2" });
+    expect(ledger.get(intent.id)?.state).toBe("revoked");
+    expect(ledger.reserveReconcile(intent.id)).toBeUndefined();
+
+    // A previously in-flight, now superseded `unknown` row still allows bounded read-only
+    // reconciliation, but never a submit. Use its own canonical source so the row can exist
+    // before the cancel-all that supersedes it.
+    const inFlightSource = "brief:in-flight-then-cancelled";
+    ledger.recordApproval({ canonicalSource: inFlightSource, contentVersion: "v1", destinations: [X], approvalRef: "owner:10" });
+    const inFlight = ledger.commitIntent({ ...X, canonicalSource: inFlightSource, contentVersion: "v1" });
+    expect(inFlight.action).toBe("submit");
+    ledger.beginSubmit(inFlight.id);
+    ledger.markUnconfirmed(inFlight.id, "timeout");
+    ledger.recordApproval({ canonicalSource: inFlightSource, contentVersion: "v1", destinations: [], approvalRef: "owner:11" });
+    expect(ledger.get(inFlight.id)?.state).toBe("unknown");
+    expect(ledger.get(inFlight.id)?.scopeSupersededBy).toBeGreaterThan(0);
+    const reservation = ledger.reserveReconcile(inFlight.id);
+    expect(reservation).not.toBeUndefined();
+    ledger.completeReconcile(reservation!, { found: false });
+    expect(ledger.get(inFlight.id)?.state).toBe("unknown");
+    expect(ledger.beginSubmit(inFlight.id)).toBe(false);
   });
 });

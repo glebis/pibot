@@ -35,8 +35,11 @@
 //     first one, both when an intent is created/reused and at the final submit boundary. A
 //     `destinations: []` approval is an explicit cancel-all that revokes every pending
 //     destination and keeps already-submitted evidence.
-//  9. The read-only reconciliation bound is enforced before the read, with a durable exhausted
-//     state; `reconcileBudget(id)` lets a caller check it instead of reading and then failing.
+//  9. The read-only reconciliation bound is claimed BEFORE the read: `reserveReconcile` atomically
+//     consumes the next attempt and persists a reservation token under the cross-process lock, and
+//     `completeReconcile` refuses a result with no outstanding token. Two instances with a budget
+//     of one therefore perform exactly one external read. A crash after reservation keeps the
+//     attempt spent (no silent re-arm). `reconcileBudget` is an advisory status view only.
 //
 // Activation: this is an opt-in source integration. Nothing in the repository calls it yet,
 // because the real posting route is an external browser skill (see the exact boundary in
@@ -46,7 +49,7 @@
 // allowlist cannot enforce it either: `click`, `press`, `fill` and `keyboard` are all legitimate
 // posting-loop steps, so no in-repo argv shape distinguishes the Post click from composing.
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { writeJsonAtomic } from "./util.js";
@@ -144,6 +147,10 @@ export interface PublicationRecord extends PublicationIdentity {
   reconcileAttempts?: number;
   /** durable terminal marker: the bounded read-only budget is spent; manual review only */
   reconcileExhausted?: boolean;
+  /** outstanding read-only reconciliation reservations. Each entry is created by
+   *  `reserveReconcile` BEFORE the external read and consumed by `completeReconcile`; an entry
+   *  left behind by a crash keeps its consumed attempt (no silent re-arm) and is otherwise inert. */
+  reconcileReservations?: ReconcileReservationEntry[];
 }
 
 interface Persisted {
@@ -198,6 +205,24 @@ export interface PublicationReconcileBudget {
   maxAttempts: number;
   /** durable terminal state (budget spent or explicitly marked); never auto-reset */
   exhausted: boolean;
+}
+
+/** A durable claim on one bounded read-only reconciliation read, taken BEFORE the read. */
+export interface ReconcileReservationEntry {
+  token: string;
+  at: number;
+  /** the 1-based attempt number this reservation consumes */
+  attempt: number;
+}
+
+/**
+ * The proof a caller holds to record the result of one read-only reconciliation. It is bound to
+ * the record id and a token that only `reserveReconcile` can mint; `completeReconcile` refuses a
+ * reservation it did not persist, so a read cannot be "counted" after the fact.
+ */
+export interface ReconcileReservation extends ReconcileReservationEntry {
+  id: string;
+  maxAttempts: number;
 }
 
 interface SiblingConflict {
@@ -830,51 +855,93 @@ export class PublicationLedger {
   }
 
   /**
-   * Bounded READ-ONLY reconciliation for an `unknown` record.
+   * Claim ONE bounded READ-ONLY reconciliation read for an `unknown` record, BEFORE the read.
    *
-   * `found: false` is explicitly NOT evidence of absence: propagation/history visibility can
-   * lag. The record stays `unknown`. `found: true` requires the observed post id/url, which
-   * becomes the truthful confirmed receipt. The attempt counter is durable and bounded, so a
-   * caller cannot loop indefinitely; an exhausted budget is a manual-review state, not a
-   * licence to re-post.
+   * This is the atomic gate: under the cross-process lock it checks the durable budget, consumes
+   * the next attempt and persists a reservation token. A second process/instance that calls this
+   * after the first reservation sees the consumed attempt and gets `undefined`, so it must not
+   * read. The consuming write happens BEFORE any external GET, which is what stops two callers
+   * with `maxAttempts: 1` from both reading.
+   *
+   * A crash between this call and `completeReconcile` leaves the attempt consumed and the token
+   * inert: a restart never silently re-arms it. `undefined` also means the record is missing, is
+   * not `unknown` (revoked/published/failed), or the budget is already exhausted.
    */
-  reconcile(
-    id: string,
-    observed: { found: boolean; postId?: string; url?: string },
-    opts: { maxAttempts?: number } = {},
-  ): PublicationRecord | undefined {
-    return this.withLock(() => this.reconcileLocked(id, observed, opts));
+  reserveReconcile(id: string, opts: { maxAttempts?: number } = {}): ReconcileReservation | undefined {
+    return this.withLock(() => this.reserveReconcileLocked(id, opts));
   }
 
-  private reconcileLocked(
-    id: string,
-    observed: { found: boolean; postId?: string; url?: string },
-    opts: { maxAttempts?: number },
-  ): PublicationRecord | undefined {
+  private reserveReconcileLocked(id: string, opts: { maxAttempts?: number }): ReconcileReservation | undefined {
     const record = this.records.get(id);
-    if (!record || record.state !== "unknown") return record ? { ...record } : undefined;
+    if (!record || record.state !== "unknown") return undefined;
 
     const budget = this.reconcileBudgetFor(record, opts.maxAttempts);
     if (!budget.allowed) {
-      // The bound is enforced HERE, not by rewriting the error after another read: an exhausted
-      // record is not incremented again and the caller is not given a fresh reason to read.
-      // This is a durable manual-review state with no automatic reset.
-      if (!record.reconcileExhausted) {
-        record.reconcileExhausted = true;
-        record.updatedAt = this.now();
-        record.error = reconcileExhaustedMessage(budget.attempts);
-        this.persist();
-      }
+      this.markReconcileExhaustedLocked(record, budget.attempts);
+      return undefined;
+    }
+
+    const attempt = budget.attempts + 1;
+    const entry: ReconcileReservationEntry = { token: randomUUID(), at: this.now(), attempt };
+    record.reconcileAttempts = attempt;
+    record.reconcileReservations = [...(record.reconcileReservations ?? []), entry];
+    record.updatedAt = this.now();
+    if (attempt >= budget.maxAttempts) {
+      // The last allowed attempt is consumed now, not after the read: a crash or a slow reader
+      // cannot leave the record looking as if another read is still available.
+      record.reconcileExhausted = true;
+      record.error = reconcileExhaustedMessage(attempt);
+    }
+    this.persist();
+    return { id, ...entry, maxAttempts: budget.maxAttempts };
+  }
+
+  /**
+   * Record the result of a read that was authorized by `reserveReconcile`.
+   *
+   * The token is the enforceable part: a completion without an outstanding reservation is refused
+   * (`undefined`) and changes nothing, so a caller cannot perform a read first and count it
+   * afterwards. `found: false` is explicitly NOT evidence of absence — propagation/history
+   * visibility can lag — so the record stays `unknown`. `found: true` requires the observed post
+   * id/url and becomes the truthful readback receipt.
+   */
+  completeReconcile(
+    reservation: ReconcileReservation,
+    observed: { found: boolean; postId?: string; url?: string },
+  ): PublicationRecord | undefined {
+    return this.withLock(() => this.completeReconcileLocked(reservation, observed));
+  }
+
+  private completeReconcileLocked(
+    reservation: ReconcileReservation,
+    observed: { found: boolean; postId?: string; url?: string },
+  ): PublicationRecord | undefined {
+    const record = this.records.get(reservation.id);
+    if (!record) return undefined;
+    const outstanding = record.reconcileReservations ?? [];
+    if (!outstanding.some((entry) => entry.token === reservation.token)) {
+      // No matching reservation: this read was never claimed (or was already completed/crashed).
+      // Refuse rather than counting an unclaimed read, which is the audited bypass.
+      return undefined;
+    }
+    if (observed.found && !observed.postId?.trim() && !observed.url?.trim()) {
+      throw new Error("a reconciled publication needs the observed post id or url");
+    }
+    record.reconcileReservations = outstanding.filter((entry) => entry.token !== reservation.token);
+    record.updatedAt = this.now();
+
+    if (record.state === "published") {
+      // Another completion already confirmed it; keep the platform evidence and drop the claim.
+      this.persist();
+      return { ...record };
+    }
+    if (record.state !== "unknown") {
+      // Revoked/failed by an owner decision while the read was in flight: keep that state.
+      this.persist();
       return { ...record };
     }
 
-    record.reconcileAttempts = budget.attempts + 1;
-    record.updatedAt = this.now();
-
     if (observed.found) {
-      if (!observed.postId?.trim() && !observed.url?.trim()) {
-        throw new Error("a reconciled publication needs the observed post id or url");
-      }
       record.state = "published";
       record.confirmed = {
         ...(observed.postId ? { postId: observed.postId } : {}),
@@ -888,9 +955,8 @@ export class PublicationLedger {
       return { ...record };
     }
 
-    if (record.reconcileAttempts >= budget.maxAttempts) {
-      record.reconcileExhausted = true;
-      record.error = reconcileExhaustedMessage(record.reconcileAttempts);
+    if (record.reconcileExhausted) {
+      record.error = reconcileExhaustedMessage(record.reconcileAttempts ?? reservation.attempt);
     } else {
       record.error = "read-only reconciliation did not see the post yet; missing profile/history visibility does not prove it was not sent";
     }
@@ -899,15 +965,39 @@ export class PublicationLedger {
   }
 
   /**
-   * May the caller perform ONE more read-only reconciliation for this record? Check this BEFORE
-   * the read (profile/post-history GET, etc.). The counter and bound are shared with `reconcile`,
-   * so a caller that obeys the predicate can never read past the budget, and `reconcile` itself
-   * refuses an over-budget read if it is called anyway.
+   * Convenience wrapper: atomically reserve a bounded read, run the real read-only callback, then
+   * record its result. Exactly one callback runs per available attempt even when several instances
+   * call this concurrently. If `reader` throws, the reservation and its consumed attempt REMAIN —
+   * a failed/crashed read is not silently re-armed.
+   */
+  async reconcileReserved(
+    id: string,
+    reader: () => { found: boolean; postId?: string; url?: string } | Promise<{ found: boolean; postId?: string; url?: string }>,
+    opts: { maxAttempts?: number } = {},
+  ): Promise<PublicationRecord | undefined> {
+    const reservation = this.reserveReconcile(id, opts);
+    if (!reservation) return this.get(id);
+    const observed = await reader();
+    return this.completeReconcile(reservation, observed);
+  }
+
+  /**
+   * Read-only, ADVISORY view of the reconciliation budget. It does not reserve anything and must
+   * never gate an external read: use `reserveReconcile` for that. It exists for status/reporting
+   * and reflects committed reservations because they are persisted.
    */
   reconcileBudget(id: string, opts: { maxAttempts?: number } = {}): PublicationReconcileBudget {
     const record = this.peekRecord(id);
     if (!record) return { found: false, allowed: false, attempts: 0, maxAttempts: 0, exhausted: true };
     return { found: true, ...this.reconcileBudgetFor(record, opts.maxAttempts) };
+  }
+
+  private markReconcileExhaustedLocked(record: PublicationRecord, attempts: number): void {
+    if (record.reconcileExhausted) return;
+    record.reconcileExhausted = true;
+    record.updatedAt = this.now();
+    record.error = reconcileExhaustedMessage(attempts);
+    this.persist();
   }
 
   /**
