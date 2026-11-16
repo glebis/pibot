@@ -37,14 +37,21 @@ reasoning remains an **integration boundary**, not a completed change.
   proceed, the effective upload capability, the exact media+caption intent with a
   caption hash, the media fact, and a distinct lifecycle state:
   `not_started | permission_blocked | implemented | staged | activated | verified`.
+- `lifecycle` is reported **work evidence**, kept separate from current
+  `dispatchable`. A missing allowlist entry today does not erase a reported
+  `implemented`/`staged` adapter, and a later timed-out approval does not erase work
+  that was already reported. `unknowns` records what the evidence cannot establish.
 - `dispatchPublication(report, dispatch)` refuses to call the publication callback
-  unless the report is `ok`, so a missing capability blocks **before** dispatch.
+  unless the report is `ok` (an alias of `dispatchable`), so a missing capability blocks
+  **before** dispatch.
 - Delivery is tracked separately: `downloaded | delivered_to_chat | submitted |
   confirmed_published`. A downloaded file or a chat delivery is never promoted to
   submission or publication. A claimed submission with no upload capability is clamped
   to the strongest verifiable local stage and reported as a contradiction.
-- A timed-out approval forces `not_started`; it can never be reported as staged work and
-  the report explicitly says not to recommend a restart.
+- A timed-out approval before any work reports `not_started`, says nothing is staged,
+  and says not to recommend a restart. If work was already reported, the timeout is
+  reported as a later fact without erasing that work; activation still remains
+  unapproved and non-dispatchable.
 - `src/plugins/exec-plugin.ts` registers `publication_preflight`, which computes the
   capability from the **same allowlist that plugin enforces** (including per-agent
   overrides) via `browserUploadCapability`.
@@ -71,12 +78,14 @@ deterministic fixtures. It is a review artifact: adding the `upload` subcommand 
 
 ## Lifecycle truth table used by the report
 
-| Situation | lifecycle | ok |
+| Situation | lifecycle | dispatchable |
 | --- | --- | --- |
-| no approval | `not_started` | false |
-| approval timed out | `not_started` (never `staged`) | false |
-| approved but upload missing | `permission_blocked` | false |
-| adapter exists, upload missing | `implemented` | false |
+| no approval, no work claim | `not_started` or `permission_blocked` (capability-dependent) | false |
+| approval timed out before any work | `not_started`; `unknowns` says no historical evidence | false |
+| approval timed out after reported work | reported `implemented`/`staged` retained; timeout is a later fact | false |
+| approved, upload missing, no work claim | `permission_blocked`; `unknowns` says no historical evidence | false |
+| adapter reported, upload missing | `implemented` retained as work evidence | false |
+| staging reported, upload missing | `staged` retained as work evidence | false |
 | upload present, staged but not activated | `staged` | false |
 | upload present, activated, approved | `activated` | true |
 | upload present, live verification done | `verified` | true |

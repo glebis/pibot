@@ -27,10 +27,12 @@ type ReadSnapshot =
   | { ok: false; reason: string };
 
 interface Heading {
-  /** byte offset of the heading line start */
+  /** character offset of the heading line start */
   lineStart: number;
-  /** byte offset of the heading line end (before the newline) */
+  /** character offset of the heading line end (before the newline) */
   lineEnd: number;
+  /** 1-based line number, for ambiguity messages */
+  line: number;
   level: number;
   title: string;
 }
@@ -180,17 +182,37 @@ function writeAtomic(target: string, content: string): void {
   }
 }
 
+/**
+ * Real ATX headings only: fenced code (``` / ~~~) is skipped so a documented
+ * example such as "## Log" is never mistaken for the note's actual section.
+ * Fence length and character must match on close, which also handles a longer
+ * outer fence wrapping a shorter example fence.
+ */
 function findHeadings(text: string): Heading[] {
   const headings: Heading[] = [];
   let lineStart = 0;
+  let line = 1;
+  let fence: { char: string; length: number } | undefined;
   while (lineStart <= text.length) {
     const newline = text.indexOf("\n", lineStart);
     const lineEnd = newline === -1 ? text.length : newline;
-    const line = text.slice(lineStart, lineEnd);
-    const match = /^(#{1,6})[ \t]+(.+?)[ \t]*\r?$/.exec(line);
-    if (match) headings.push({ lineStart, lineEnd, level: match[1].length, title: match[2].trim() });
+    const raw = text.slice(lineStart, lineEnd);
+    const content = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (fence) {
+      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(content);
+      if (close && close[1][0] === fence.char && close[1].length >= fence.length) fence = undefined;
+    } else {
+      const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(content);
+      if (open && (open[1][0] === "~" || !open[2].includes("`"))) {
+        fence = { char: open[1][0], length: open[1].length };
+      } else {
+        const match = /^(#{1,6})[ \t]+(.+?)[ \t]*$/.exec(content);
+        if (match) headings.push({ lineStart, lineEnd, line, level: match[1].length, title: match[2].trim() });
+      }
+    }
     if (newline === -1) break;
     lineStart = newline + 1;
+    line++;
   }
   return headings;
 }
@@ -202,16 +224,25 @@ interface SectionSlice {
   hasNext: boolean;
 }
 
-function findSection(text: string, headings: Heading[], name: string): SectionSlice | undefined {
+type SectionLookup =
+  | { kind: "found"; slice: SectionSlice }
+  | { kind: "missing" }
+  | { kind: "ambiguous"; lines: number[] };
+
+function findSection(text: string, headings: Heading[], name: string): SectionLookup {
   const wanted = name.trim().toLowerCase();
-  const index = headings.findIndex((heading) => heading.title.toLowerCase() === wanted);
-  if (index === -1) return undefined;
-  const heading = headings[index];
+  const matches = headings.filter((heading) => heading.title.toLowerCase() === wanted);
+  if (matches.length === 0) return { kind: "missing" };
+  // Two real headings with the same title are two plausible targets. Choosing the
+  // first would silently edit the wrong one, so the caller must disambiguate.
+  if (matches.length > 1) return { kind: "ambiguous", lines: matches.map((heading) => heading.line) };
+  const index = headings.indexOf(matches[0]);
+  const heading = matches[0];
   const next = headings.slice(index + 1).find((candidate) => candidate.level <= heading.level);
   let bodyStart = heading.lineEnd;
   if (text[bodyStart] === "\r") bodyStart++;
   if (text[bodyStart] === "\n") bodyStart++;
-  return { bodyStart, bodyEnd: next ? next.lineStart : text.length, hasNext: Boolean(next) };
+  return { kind: "found", slice: { bodyStart, bodyEnd: next ? next.lineStart : text.length, hasNext: Boolean(next) } };
 }
 
 function entryAlreadyPresent(sectionText: string, entry: string): boolean {
@@ -233,8 +264,14 @@ type AppendResult =
  */
 function appendToSection(text: string, sectionName: string, entry: string): AppendResult {
   const headings = findHeadings(text);
-  const slice = findSection(text, headings, sectionName);
-  if (!slice) {
+  const lookup = findSection(text, headings, sectionName);
+  if (lookup.kind === "ambiguous") {
+    return {
+      ok: false,
+      reason: `section "${sectionName}" is ambiguous: ${lookup.lines.length} real headings match (lines ${lookup.lines.join(", ")}); refusing to choose one — edit the note so exactly one "${sectionName}" section remains`,
+    };
+  }
+  if (lookup.kind === "missing") {
     const available = headings.map((heading) => heading.title);
     return {
       ok: false,
@@ -243,6 +280,7 @@ function appendToSection(text: string, sectionName: string, entry: string): Appe
         : `section "${sectionName}" not found; the note has no Markdown headings`,
     };
   }
+  const slice = lookup.slice;
   const sectionText = text.slice(slice.bodyStart, slice.bodyEnd);
   if (entryAlreadyPresent(sectionText, entry)) return { ok: true, text, duplicate: true };
 
@@ -483,7 +521,7 @@ export function vaultPlugin(deps: VaultPluginDeps): InlineExtension {
         name: "vault_log_append",
         label: "Append to vault note section",
         description:
-          "Append one entry to a named section of an existing Markdown note (default section \"Log\"). Section-aware and idempotent: the exact entry already present is skipped, all other bytes (frontmatter, template, other sections) are preserved, and a file that cannot be read completely is refused rather than rewritten. Same-process writers serialize; another PiBot process honors an advisory lock. A foreign writer that ignores the lock can still race the final rename, so pass expectedSha256 when the version matters. Use this for Daily log lines and other routine additions; never rewrite the whole note.",
+          "Append one entry to a named section of an existing Markdown note (default section \"Log\"). Section-aware and idempotent: the exact entry already present is skipped, all other bytes (frontmatter, template, other sections) are preserved, headings inside fenced code examples are ignored, duplicate real sections are refused rather than guessed, and a file that cannot be read completely is refused rather than rewritten. An append that would make the note exceed the byte cap is refused, leaving the prior bytes intact. Same-process writers serialize; another PiBot process honors an advisory lock. A foreign writer that ignores the lock can still race the final rename, so pass expectedSha256 when the version matters. Use this for Daily log lines and other routine additions; never rewrite the whole note.",
         parameters: Type.Object({
           path: Type.String({ description: "Path relative to the vault root (or absolute inside the vault)" }),
           entry: Type.String({ description: "Entry text to append (one or more lines)" }),
@@ -504,13 +542,18 @@ export function vaultPlugin(deps: VaultPluginDeps): InlineExtension {
               if (existing?.isDirectory()) return refuse("target is a directory");
               if (existing?.isSymbolicLink()) return refuse("target is a symlink");
               if (!existing) {
+                const newNote = `## ${section}\n\n${entry}\n`;
+                const newNoteBytes = Buffer.byteLength(newNote, "utf8");
+                if (newNoteBytes > maxBytes) {
+                  return refuse(`a new "${section}" note would be ${newNoteBytes} bytes (including the heading), which exceeds the ${maxBytes}-byte cap; nothing written`);
+                }
                 fs.mkdirSync(path.dirname(target), { recursive: true });
                 const reconfined = resolveInsideVault(params.path);
                 if (!reconfined || reconfined !== target) return refuse("path escaped the vault while creating the note");
                 const release = acquireFileLock(target);
                 try {
                   if (fs.lstatSync(target, { throwIfNoEntry: false })) return refuse("target appeared while creating the note; nothing written");
-                  writeAtomic(target, `## ${section}\n\n${entry}\n`);
+                  writeAtomic(target, newNote);
                 } finally { release(); }
                 return {
                   content: [{ type: "text", text: `Created ${path.relative(vaultDir, target)} with the first "${section}" entry.` }],
@@ -534,6 +577,12 @@ export function vaultPlugin(deps: VaultPluginDeps): InlineExtension {
                     content: [{ type: "text", text: `Skipped duplicate entry in "${section}" of ${path.relative(vaultDir, target)}; file unchanged.` }],
                     details: { ok: true, created: false, appended: false, duplicate: true, path: path.relative(vaultDir, target), section },
                   };
+                }
+                // The read cap only bounds the old file. Validate the merged UTF-8 size so
+                // an append can never produce a note that vault_read/readComplete refuses.
+                const finalBytes = Buffer.byteLength(result.text, "utf8");
+                if (finalBytes > maxBytes) {
+                  return refuse(`appending would make ${path.relative(vaultDir, target)} ${finalBytes} bytes, which exceeds the ${maxBytes}-byte cap; nothing written`);
                 }
                 writeAtomic(target, result.text);
                 return {

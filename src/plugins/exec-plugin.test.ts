@@ -790,7 +790,9 @@ describe("publication preflight at the real exec boundary", () => {
       });
       const report = JSON.parse(result.content[0].text);
       expect(report.ok).toBe(false);
-      expect(report.lifecycle).toBe("permission_blocked");
+      expect(report.dispatchable).toBe(false);
+      expect(report.lifecycle).toBe("activated");
+      expect(report.blockers.join(" ")).toContain("retained as work evidence");
       expect(report.delivery).toBe("delivered_to_chat");
       expect(report.blocker).toContain("no upload subcommand");
       expect(report.intent.caption).toBe("exact approved caption");
@@ -814,7 +816,9 @@ describe("publication preflight at the real exec boundary", () => {
       });
       const report = JSON.parse(result.content[0].text);
       expect(report.ok).toBe(false);
-      expect(report.lifecycle).toBe("permission_blocked");
+      expect(report.dispatchable).toBe(false);
+      expect(report.lifecycle).toBe("staged");
+      expect(report.blockers.join(" ")).toContain("retained as work evidence");
       expect(report.blocker).toContain("no agent-browser entry");
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });

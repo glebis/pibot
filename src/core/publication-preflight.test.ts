@@ -47,7 +47,8 @@ describe("publication preflight", () => {
       claimedLifecycle: "activated",
     });
     expect(report.ok).toBe(false);
-    expect(report.lifecycle).toBe("permission_blocked");
+    expect(report.lifecycle).toBe("activated");
+    expect(report.blockers.join(" ")).toContain("retained as work evidence");
     expect(report.blocker).toContain("no upload subcommand");
     const result = await dispatchPublication(report, dispatch);
     expect(result.dispatched).toBe(false);
@@ -91,28 +92,65 @@ describe("publication preflight", () => {
       claimedLifecycle: "staged",
     });
     expect(report.delivery).toBe("delivered_to_chat");
-    expect(report.lifecycle).toBe("permission_blocked");
-    expect(report.ok).toBe(false);
+    expect(report.lifecycle).toBe("staged");
+    expect(report.dispatchable).toBe(false);
     expect(report.blocker).toBeTruthy();
     expect(report.blockers.join(" ")).toContain("not a submission");
+    expect(report.blockers.join(" ")).toContain("retained as work evidence");
   });
 
-  it("reports a timed-out approval as not started, never staged, and never recommends a restart", async () => {
+  it("reports a timed-out approval before any work as not started, never staged, and never recommends a restart", async () => {
     const dispatch = vi.fn(async () => undefined);
+    const report = publicationPreflight({
+      intent: intent(mediaFile()),
+      upload: BLOCKED,
+      approval: { status: "timed_out" },
+    });
+    expect(report.lifecycle).toBe("not_started");
+    expect(report.ok).toBe(false);
+    expect(report.dispatchable).toBe(false);
+    expect(report.blocker).toContain("timed out");
+    expect(report.blocker).toContain("nothing is staged");
+    expect(report.blocker).toContain("do not recommend restarting");
+    expect(report.unknowns.join(" ")).toContain("no historical evidence");
+    const result = await dispatchPublication(report, dispatch);
+    expect(result.dispatched).toBe(false);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it("does not erase staged work when a later approval times out", () => {
     const report = publicationPreflight({
       intent: intent(mediaFile()),
       upload: BLOCKED,
       approval: { status: "timed_out" },
       claimedLifecycle: "staged",
     });
-    expect(report.lifecycle).toBe("not_started");
-    expect(report.ok).toBe(false);
-    expect(report.blocker).toContain("timed out");
-    expect(report.blocker).toContain("nothing is staged");
-    expect(report.blocker).toContain("do not recommend restarting");
-    const result = await dispatchPublication(report, dispatch);
-    expect(result.dispatched).toBe(false);
-    expect(dispatch).not.toHaveBeenCalled();
+    expect(report.lifecycle).toBe("staged");
+    expect(report.dispatchable).toBe(false);
+    expect(report.blockers.join(" ")).toContain("does not erase");
+    expect(report.blockers.join(" ")).toContain("not a restart issue");
+    expect(report.unknowns.join(" ")).toContain("whether activation was ever approved is unknown");
+  });
+
+  it("retains reported staging when the current upload route is inactive", () => {
+    const report = publicationPreflight({
+      intent: intent(mediaFile()),
+      upload: BLOCKED,
+      approval: { status: "approved" },
+      claimedLifecycle: "staged",
+    });
+    expect(report.lifecycle).toBe("staged");
+    expect(report.dispatchable).toBe(false);
+    expect(report.blocker).toContain("no upload subcommand");
+    expect(report.blockers.join(" ")).toContain("retained as work evidence");
+    expect(report.blockers.join(" ")).not.toContain("cannot be true");
+  });
+
+  it("reports no historical evidence distinctly instead of guessing", () => {
+    const report = publicationPreflight({ intent: intent(mediaFile()), upload: BLOCKED, approval: { status: "none" } });
+    expect(report.lifecycle).toBe("permission_blocked");
+    expect(report.unknowns.join(" ")).toContain("no reported evidence");
+    expect(report.dispatchable).toBe(false);
   });
 
   it("distinguishes an implemented adapter from a permission-blocked one", () => {
@@ -121,7 +159,8 @@ describe("publication preflight", () => {
     const implemented = publicationPreflight({ intent: intent(mediaFile()), upload: BLOCKED, claimedLifecycle: "implemented" });
     expect(implemented.lifecycle).toBe("implemented");
     expect(implemented.ok).toBe(false);
-    expect(implemented.blocker).toContain("not activatable");
+    expect(implemented.blocker).toContain("implemented in source only");
+    expect(implemented.blockers.join(" ")).toContain("does not mean the work was never done");
   });
 
   it("dispatches only an approved, activated, available intent", async () => {

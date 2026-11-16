@@ -76,15 +76,26 @@ export interface PublicationMediaFact {
 }
 
 export interface PublicationPreflightReport {
+  /**
+   * Factual work evidence (reported implementation/staging/activation), not a
+   * restatement of current permission. A missing allowlist entry must not erase
+   * work that was already done, and a later timed-out approval must not either.
+   */
   lifecycle: PublicationLifecycle;
   delivery: PublicationDelivery;
+  /** true only when the CURRENT effective route can dispatch this exact intent */
+  dispatchable: boolean;
+  /** alias of dispatchable, kept for callers that gate on ok */
   ok: boolean;
   /** single precise blocker for display */
   blocker?: string;
   /** every blocker found, for an inspectable review */
   blockers: string[];
+  /** things the evidence cannot establish, reported instead of guessed */
+  unknowns: string[];
   intent: PublicationIntent & { captionSha256: string };
   upload: UploadCapability;
+  approval: ApprovalStatus;
   media: PublicationMediaFact;
   limits: string[];
 }
@@ -142,39 +153,58 @@ function deriveDelivery(
   return { delivery: local };
 }
 
+const WORK_EVIDENCE = new Set<PublicationLifecycle>(["implemented", "staged", "activated", "verified"]);
+
+/**
+ * Resolve the reported work evidence without letting current permission (or a later
+ * approval timeout) rewrite history. `lifecycle` answers "what was reported as done?";
+ * dispatchability is computed separately from the CURRENT route and approval.
+ */
 function deriveLifecycle(
   input: PublicationPreflightInput,
   approval: ApprovalStatus,
-): { lifecycle: PublicationLifecycle; blockers: string[] } {
+): { lifecycle: PublicationLifecycle; blockers: string[]; unknowns: string[] } {
   const blockers: string[] = [];
-  const claimed = input.claimedLifecycle ?? "not_started";
+  const unknowns: string[] = [];
+  const reported = input.claimedLifecycle;
+  const hasWorkEvidence = reported !== undefined && WORK_EVIDENCE.has(reported);
 
-  if (approval === "timed_out") {
+  if (approval === "timed_out" && !hasWorkEvidence) {
     return {
       lifecycle: "not_started",
       blockers: [
         "development approval timed out before any inspection, change, test or staging; nothing is staged and nothing awaits activation — this is not a restart issue, so do not recommend restarting",
       ],
+      unknowns: ["no historical evidence indicates that implementation or staging began"],
     };
+  }
+
+  let lifecycle: PublicationLifecycle;
+  if (hasWorkEvidence) {
+    lifecycle = reported;
+  } else if (input.upload.available) {
+    lifecycle = "not_started";
+  } else {
+    lifecycle = "permission_blocked";
+    unknowns.push("no reported evidence of implementation, staging or activation; the current state is permission-blocked");
   }
 
   if (!input.upload.available) {
-    if (claimed === "staged" || claimed === "activated" || claimed === "verified") {
-      return {
-        lifecycle: "permission_blocked",
-        blockers: [`claimed lifecycle "${claimed}" cannot be true: ${input.upload.detail}`],
-      };
+    if (lifecycle === "implemented") {
+      blockers.push(`implemented in source only: ${input.upload.detail}; the current route cannot dispatch, but that does not mean the work was never done`);
+    } else if (lifecycle === "staged" || lifecycle === "activated" || lifecycle === "verified") {
+      blockers.push(`current effective route has no upload capability: ${input.upload.detail}; the reported "${lifecycle}" state is retained as work evidence but cannot be dispatched or verified now`);
+    } else {
+      blockers.push(`native-video publication is blocked before dispatch: ${input.upload.detail}. Downloaded media and chat delivery are not publication.`);
     }
-    if (claimed === "implemented") {
-      return { lifecycle: "implemented", blockers: [`implemented in source only and not activatable: ${input.upload.detail}`] };
-    }
-    return {
-      lifecycle: "permission_blocked",
-      blockers: [`native-video publication is blocked before dispatch: ${input.upload.detail}. Downloaded media and chat delivery are not publication.`],
-    };
   }
 
-  return { lifecycle: claimed, blockers: [] };
+  if (approval === "timed_out" && hasWorkEvidence) {
+    blockers.push(`a later development approval timed out after the reported "${lifecycle}" work; the timeout does not erase that work and is not a restart issue, but it is not an approved activation`);
+    unknowns.push("whether activation was ever approved is unknown after the timed-out approval");
+  }
+
+  return { lifecycle, blockers, unknowns };
 }
 
 /**
@@ -185,7 +215,7 @@ function deriveLifecycle(
 export function publicationPreflight(input: PublicationPreflightInput): PublicationPreflightReport {
   const approval = input.approval?.status ?? "none";
   const { delivery, contradiction } = deriveDelivery(input.observed, input.upload.available);
-  const { lifecycle, blockers } = deriveLifecycle(input, approval);
+  const { lifecycle, blockers, unknowns } = deriveLifecycle(input, approval);
   const media = inspectMedia(input.intent.mediaPath);
 
   if (contradiction) blockers.push(contradiction);
@@ -217,11 +247,14 @@ export function publicationPreflight(input: PublicationPreflightInput): Publicat
   return {
     lifecycle,
     delivery,
+    dispatchable,
     ok: dispatchable,
     ...(blockers.length ? { blocker: blockers[0] } : {}),
     blockers,
+    unknowns,
     intent: { ...input.intent, captionSha256: sha256(input.intent.caption) },
     upload: input.upload,
+    approval,
     media,
     limits: [...LIMITS],
   };

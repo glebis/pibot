@@ -771,7 +771,7 @@ export function execPlugin(deps: ExecPluginDeps): InlineExtension {
         name: "publication_preflight",
         label: "Publication preflight",
         description:
-          "Check this agent's REAL exec route before promising or dispatching a native-video publication. Returns a bounded JSON report: the effective upload capability, one precise blocker when publication is impossible, the exact media+caption intent with a caption hash, and the delivery stage. Downloaded media and chat delivery never count as submission or publication. A timed-out approval reports not started (never staged) and must not trigger a restart.",
+          "Check this agent's REAL exec route before promising or dispatching a native-video publication. Returns a bounded JSON report: the effective upload capability, one precise blocker when publication is impossible, the exact media+caption intent with a caption hash, the delivery stage, and reported work evidence separately from current dispatchability. Downloaded media and chat delivery never count as submission or publication. A timed-out approval before any work reports not started; a later timeout does not erase earlier staging. A timed-out approval must not trigger a restart.",
         parameters: Type.Object({
           mediaPath: Type.String({ description: "Exact local media file intended for publication" }),
           caption: Type.String({ description: "Exact approved caption supplied by the owner; never paraphrase or substitute" }),
@@ -780,7 +780,7 @@ export function execPlugin(deps: ExecPluginDeps): InlineExtension {
           claimedLifecycle: Type.Optional(Type.Union([
             Type.Literal("not_started"), Type.Literal("permission_blocked"), Type.Literal("implemented"),
             Type.Literal("staged"), Type.Literal("activated"), Type.Literal("verified"),
-          ], { description: "Self-reported lifecycle; the report may only downgrade it" })),
+          ], { description: "Self-reported work evidence; the report retains it while independently refusing dispatch when the current route or approval is insufficient" })),
           downloaded: Type.Optional(Type.Boolean({ description: "Media has been downloaded locally" })),
           deliveredToChat: Type.Optional(Type.Boolean({ description: "Media was delivered to the owner chat (NOT publication)" })),
           submitted: Type.Optional(Type.Boolean({ description: "A submission was attempted (not confirmed published)" })),
