@@ -3,6 +3,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI, InlineExtension, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { Value } from "typebox/value";
+import { scheduledDigestBrief } from "../core/digest-contract.js";
 import { digestPlugin } from "./digest-plugin.js";
 
 type Tool = ToolDefinition & { execute: (...args: unknown[]) => Promise<{ content: Array<{ text: string }>; details: Record<string, unknown> }> };
@@ -568,5 +570,157 @@ describe("known constraints survive an invalid contract (review blocker 2)", () 
     expect(r.details).toMatchObject({ decision: "excluded", blocked: true, required: false, excluded: ["ads"], contractUsable: true });
     expect(r.details.gapCodes).toEqual([]);
     expect(r.details.occurrence).toBe("sc_igkw5m@2026-11-15");
+  });
+});
+
+// bd pibot-sfsv review: direct execute() calls bypass the registered tool schema, so they cannot
+// catch a contract the fired brief emits but the tool refuses to accept. These tests validate the
+// ACTUAL registered `tool.parameters` (TypeBox) before executing — the same boundary the runtime
+// applies to a model tool call.
+describe("registered tool schemas accept the fired brief and reject malformed contracts (review blocker 3)", () => {
+  let agentDir: string;
+  let tools: Map<string, Tool>;
+  const NOW = Date.UTC(2026, 10, 15, 7, 8, 30);
+  const CUTOFF = Date.UTC(2026, 10, 15, 7, 0);
+
+  beforeEach(() => {
+    agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-digest-schema-"));
+    const { pi, tools: t } = captureTools();
+    factoryOf(digestPlugin({ agentId: "knower", agentDir, now: () => NOW }))(pi);
+    tools = t;
+  });
+  afterEach(() => { fs.rmSync(agentDir, { recursive: true, force: true }); });
+
+  const paramsOf = (name: string) => tools.get(name)!.parameters;
+  const accepts = (name: string, params: unknown) => Value.Check(paramsOf(name), params);
+  const execute = (name: string, params: Record<string, unknown>) =>
+    tools.get(name)!.execute("t", params) as Promise<{ content: Array<{ text: string }>; details: Record<string, unknown> }>;
+
+  it("accepts an exclusions-only contract and still blocks the excluded subject", async () => {
+    const params = { subjects: ["ads"], contract: { exclusions: ["ads"] } };
+    expect(accepts("digest_scope_check", params)).toBe(true);
+    const r = await execute("digest_scope_check", params);
+    expect(r.details).toMatchObject({ decision: "excluded", blocked: true, required: false, excluded: ["ads"] });
+    expect(r.content[0].text).toContain("Scope blocked");
+    expect(r.content[0].text).not.toContain("already authorizes");
+  });
+
+  it("accepts an incomplete brief without a deadline and fails closed while honoring exclusions", async () => {
+    // Exactly the object the run in the audit could not pass: workflow, scope, exclusions,
+    // occurrence and timezone are recorded but the deadline was never captured.
+    const contract = {
+      workflowId: "daily",
+      scope: ["agents"],
+      exclusions: ["ads"],
+      occurrenceAt: 1_794_808_800_000,
+      timeZone: "Europe/Berlin",
+    };
+    const params = { subjects: ["ads"], contract };
+    expect(accepts("digest_scope_check", params)).toBe(true);
+    const r = await execute("digest_scope_check", params);
+    expect(r.details).toMatchObject({ decision: "excluded", blocked: true, required: false, excluded: ["ads"], contractUsable: false });
+    expect(r.details.gapCodes).toContain("no-cutoff");
+    expect(r.content[0].text).toContain("Scope blocked");
+  });
+
+  it("accepts a brief missing BOTH deadline and timezone and does not certify the recorded scope", async () => {
+    const contract = { workflowId: "daily", scope: ["agents"], exclusions: ["ads"], occurrenceAt: 1_794_808_800_000 };
+    const blocked = { subjects: ["ads"], contract };
+    expect(accepts("digest_scope_check", blocked)).toBe(true);
+    const r = await execute("digest_scope_check", blocked);
+    expect(r.details).toMatchObject({ decision: "excluded", blocked: true });
+    expect(r.details.gapCodes).toEqual(expect.arrayContaining(["no-cutoff", "no-timezone"]));
+
+    // An in-scope, non-excluded subject cannot be certified from an incomplete record: it fails closed.
+    const inside = { subjects: ["agents"], contract };
+    expect(accepts("digest_scope_check", inside)).toBe(true);
+    const failClosed = await execute("digest_scope_check", inside);
+    expect(failClosed.details).toMatchObject({ decision: "needs-authority", blocked: true, required: true });
+    expect(failClosed.content[0].text).toContain("incomplete");
+  });
+
+  it("passes the object emitted by scheduledDigestBrief to digest_scope_check unchanged", async () => {
+    // The brief is the production seam: whatever JSON it emits must be accepted verbatim. This is
+    // the object the agent is told to pass, including its extra `gaps` field.
+    const brief = scheduledDigestBrief({
+      id: "sc_incomplete",
+      dueAt: NOW,
+      digest: { scope: ["agents"], exclusions: ["ads"], timeZone: "Europe/Berlin" },
+    })!;
+    const line = brief.split("\n").find((entry) => entry.includes('"gaps"'));
+    expect(line).toBeDefined();
+    const contract = JSON.parse(line!.replace("[digest-contract] ", ""));
+    const params = { subjects: ["ads"], contract };
+    expect(accepts("digest_scope_check", params)).toBe(true);
+    const r = await execute("digest_scope_check", params);
+    expect(r.details).toMatchObject({ decision: "excluded", blocked: true, required: false, excluded: ["ads"] });
+  });
+
+  it("accepts a complete allowed contract and authorizes it", async () => {
+    const contract = { workflowId: "sc_ok", scope: ["agents"], exclusions: ["ads"], cutoffAt: CUTOFF, timeZone: "Europe/Berlin" };
+    const params = { subjects: ["agents"], contract };
+    expect(accepts("digest_scope_check", params)).toBe(true);
+    const r = await execute("digest_scope_check", params);
+    expect(r.details).toMatchObject({ decision: "authorized", blocked: false, required: false, contractUsable: true, gapCodes: [] });
+    expect(r.content[0].text).toContain("No scope confirmation needed");
+  });
+
+  it("accepts a complete but FORBIDDEN contract and blocks the excluded subject", async () => {
+    // A scope/exclusion conflict is structurally valid at the schema boundary; the normalizer is
+    // what refuses it. The known prohibition still wins.
+    const contract = { workflowId: "sc_bad", scope: ["agents", "ads"], exclusions: ["ads"], cutoffAt: CUTOFF, timeZone: "Europe/Berlin" };
+    const params = { subjects: ["ads"], contract };
+    expect(accepts("digest_scope_check", params)).toBe(true);
+    const r = await execute("digest_scope_check", params);
+    expect(r.details).toMatchObject({ decision: "excluded", blocked: true, required: false, contractUsable: false });
+    expect(r.details.gapCodes).toContain("scope-exclusion-conflict");
+    expect(r.content[0].text).not.toContain("No scope confirmation needed");
+  });
+
+  it("rejects malformed contract field types at the schema boundary", () => {
+    const malformed = [
+      { subjects: ["agents"], contract: { scope: "agents" } },
+      { subjects: ["agents"], contract: { cutoffAt: "later" } },
+      { subjects: ["agents"], contract: { exclusions: [1] } },
+      { subjects: ["agents"], contract: { workflowId: 42 } },
+      { subjects: ["agents"], contract: { authorization: "admin" } },
+      { subjects: "agents" },
+    ];
+    for (const params of malformed) {
+      expect(accepts("digest_scope_check", params), JSON.stringify(params)).toBe(false);
+    }
+  });
+
+  it("accepts a partial contract at digest_verdict only to refuse a verdict and keep the prohibition", async () => {
+    const params = {
+      subjects: [{ subject: "ads", state: "completed", qualified: 1 }],
+      contract: { workflowId: "daily", scope: ["agents"], exclusions: ["ads"], timeZone: "Europe/Berlin" },
+    };
+    expect(accepts("digest_verdict", params)).toBe(true);
+    const r = await execute("digest_verdict", params);
+    expect(r.details).toMatchObject({ ok: false, verdict: "unavailable" });
+    expect(r.details.gapCodes).toContain("no-cutoff");
+    expect(r.details.scopeCheck).toMatchObject({ decision: "excluded", blocked: true });
+    expect(fs.existsSync(path.join(agentDir, "state", "digest-verdict.json"))).toBe(false);
+  });
+
+  it("accepts a complete contract at digest_verdict and digest_late_result, but refuses a partial late one", async () => {
+    const contract = { workflowId: "sc_late", scope: ["agents"], exclusions: ["ads"], cutoffAt: CUTOFF, timeZone: "Europe/Berlin" };
+    const verdictParams = { subjects: [{ subject: "agents", state: "running" }], contract };
+    expect(accepts("digest_verdict", verdictParams)).toBe(true);
+    await execute("digest_verdict", verdictParams);
+
+    const late = { subjects: [{ subject: "agents", state: "completed", qualified: 2 }], contract };
+    expect(accepts("digest_late_result", late)).toBe(true);
+    const ok = await execute("digest_late_result", late);
+    expect(ok.details).toMatchObject({ ok: true, changed: true, resubmitted: false, verdict: "drop" });
+
+    // An incomplete late contract is accepted structurally so the tool can refuse it explicitly
+    // rather than the schema erroring first; reconciliation still requires the complete contract.
+    const partialLate = { subjects: [{ subject: "agents", state: "completed", qualified: 2 }], contract: { workflowId: "sc_late", scope: ["agents"], exclusions: ["ads"] } };
+    expect(accepts("digest_late_result", partialLate)).toBe(true);
+    const refused = await execute("digest_late_result", partialLate);
+    expect(refused.details).toMatchObject({ ok: false, reason: "contract-mismatch" });
+    expect(refused.content[0].text).toContain("cannot re-scope or re-authorize");
   });
 });

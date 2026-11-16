@@ -44,6 +44,37 @@ The `digest` capability gains `digest_scope_check` and now accepts/persists the 
 `digest_verdict` and `digest_late_result`; a late call whose contract fingerprints differently is
 refused (`contract-mismatch`) rather than allowed to re-scope.
 
+## Review follow-up 3 (2026-11-16) — the registered schema rejected the fired brief
+
+An independent audit found the remaining seam: the tools' registered `contract` parameter used the
+COMPLETE `CONTRACT_SCHEMA`, which requires `workflowId`, `scope`, `cutoffAt` and `timeZone`.
+`typebox/value.Check` on the object the fired brief emits for an occurrence whose deadline/timezone
+was never captured
+(`{workflowId:"daily",scope:["agents"],exclusions:["ads"],occurrenceAt:…,timeZone:"Europe/Berlin"}`)
+was `false`, so the agent could not pass the brief's own contract unchanged and the known
+exclusions never reached `digest_scope_check`. Adding a placeholder `cutoffAt` would have invented
+a deadline, which is exactly what the contract forbids.
+
+Fixed in source (`src/plugins/digest-plugin.ts`):
+
+- `PARTIAL_CONTRACT_SCHEMA = Type.Partial(CONTRACT_SCHEMA)` — every contract field is optional at
+  the schema boundary, but each field's TYPE is still enforced (string arrays for scope/exclusions,
+  number for cutoff/occurrence/authorizedAt, the `scheduled | owner` union for authorization).
+- `digest_scope_check`, `digest_verdict` and `digest_late_result` now register the partial schema,
+  so the brief is accepted verbatim (including its extra `occurrence`/`gaps` keys; TypeBox objects
+  allow additional properties).
+- Completeness is NOT relaxed at runtime. `normalizeContract` still fails closed: an incomplete
+  contract produces no verdict, `digest_scope_check` never certifies authorization from it, and a
+  late reconciliation still requires a complete contract that fingerprints identically to the
+  recorded one. Only known prohibitions survive an incomplete record — an excluded subject remains
+  a hard block.
+
+New tests validate the ACTUAL registered `tool.parameters` with `typebox/value` before any
+`execute` call (the direct-execute tests bypass that boundary): exclusions-only, missing
+deadline/timezone, the exact brief round-trip, scope conflict, malformed field types, complete
+allowed, complete forbidden, and partial contracts at both `digest_verdict` and
+`digest_late_result`.
+
 ## Review follow-up 2 (2026-11-16) — two blockers found at `3f2152e`
 
 ### Blocker 1 — a recurring schedule persisted one absolute deadline
@@ -202,6 +233,15 @@ Exposed inputs and the exact committed tool sequence:
    part of the fingerprint: dropping it from a late call makes the contract differ and is refused.
 8. **The timeout floor is still separate and still uncommitted.** Blocker 1 covers the deadline
    *policy*, not the task's 30-minute floor; both are needed for the original incident.
+
+## Checks (review follow-up 3, run in this worktree)
+
+- `npx vitest run --configLoader runner src/plugins/digest-plugin.test.ts src/core/digest-contract.test.ts`
+  — 2 files, 115 tests passed (49 in the plugin file, including the 9 new schema-boundary tests).
+- `npm run typecheck` — exit 0.
+- `git diff --check` — exit 0.
+- Full suite deliberately deferred to the supervisor: 2.1 GiB free at check time, and the brief
+  forbids concurrent full suites on this low-space host. No ENOSPC encountered.
 
 ## Checks (review follow-up 2, run in this worktree)
 

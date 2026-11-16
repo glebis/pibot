@@ -75,6 +75,7 @@ const SUBJECT_SCHEMA = Type.Object({
   note: Type.Optional(Type.String({ description: "Short honest reason kept with a missed window, e.g. 'researcher still scraping'" })),
 });
 
+/** The COMPLETE contract: every field a successful research verdict requires. */
 const CONTRACT_SCHEMA = Type.Object({
   workflowId: Type.String({ description: "Canonical identity of the scheduled workflow occurrence, e.g. the schedule id — the SAME value on every call for this occurrence" }),
   scope: Type.Array(Type.String(), { minItems: 0, description: "Subjects authorized for this occurrence" }),
@@ -85,6 +86,18 @@ const CONTRACT_SCHEMA = Type.Object({
   authorizedAt: Type.Optional(Type.Number({ description: "When the scope was authorized (epoch ms)" })),
   authorization: Type.Optional(Type.Union([Type.Literal("scheduled"), Type.Literal("owner")], { description: "Who authorized the scope. A scheduled scope needs no reconfirmation" })),
 });
+
+/**
+ * A structurally validated but possibly INCOMPLETE contract (bd pibot-sfsv review).
+ *
+ * The fired brief forwards whatever was recorded, so an occurrence whose deadline or timezone was
+ * never captured arrives without `cutoffAt`/`timeZone`. Rejecting that at the schema boundary would
+ * prevent the tool from acting on the constraints it DOES know — above all the owner's exclusions,
+ * which must still block. Every field is therefore optional here, but its TYPE is still enforced, and
+ * `normalizeContract` decides what is usable: an incomplete contract never certifies authorization or
+ * produces a verdict, it only preserves known prohibitions (fail closed).
+ */
+const PARTIAL_CONTRACT_SCHEMA = Type.Partial(CONTRACT_SCHEMA);
 
 type LateDetails =
   | { ok: false; reason: string }
@@ -146,7 +159,7 @@ export function digestPlugin(deps: DigestPluginDeps): InlineExtension {
         ].join(" "),
         parameters: Type.Object({
           subjects: Type.Array(SUBJECT_SCHEMA, { minItems: 0, description: "One entry per active research subject" }),
-          contract: Type.Optional(CONTRACT_SCHEMA),
+          contract: Type.Optional(PARTIAL_CONTRACT_SCHEMA),
         }),
         async execute(_toolCallId, params): Promise<{ content: Array<{ type: "text"; text: string }>; details: Record<string, unknown> }> {
           const subjects = normalizeSubjects(params.subjects);
@@ -236,7 +249,7 @@ export function digestPlugin(deps: DigestPluginDeps): InlineExtension {
         ].join(" "),
         parameters: Type.Object({
           subjects: Type.Array(SUBJECT_SCHEMA, { minItems: 0, description: "The same subject list, with the late completion folded in" }),
-          contract: Type.Optional(CONTRACT_SCHEMA),
+          contract: Type.Optional(PARTIAL_CONTRACT_SCHEMA),
         }),
         async execute(_toolCallId, params): Promise<{ content: Array<{ type: "text"; text: string }>; details: LateDetails }> {
           const previous = read();
@@ -303,7 +316,7 @@ export function digestPlugin(deps: DigestPluginDeps): InlineExtension {
         parameters: Type.Object({
           subjects: Type.Array(Type.String(), { minItems: 0, description: "Subjects you are about to search" }),
           workflowId: Type.Optional(Type.String({ description: "Read the stored contract for this workflow instead of passing it inline" })),
-          contract: Type.Optional(CONTRACT_SCHEMA),
+          contract: Type.Optional(PARTIAL_CONTRACT_SCHEMA),
         }),
         async execute(_toolCallId, params) {
           // An INVALID inline contract still recorded a scope and possibly exclusions. Falling
