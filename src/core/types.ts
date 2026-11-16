@@ -16,6 +16,32 @@ export interface ScheduleRepeat {
   weekdays?: number[];
 }
 
+/**
+ * Structured metadata for a scheduled research digest (bd pibot-sfsv).
+ *
+ * Captured when the schedule is created so the authorized scope, the owner's exclusions,
+ * the result cutoff and its timezone survive delegation, a timeout and a late reply. Every
+ * field is optional: an omitted `exclusions` list means the constraint was never captured,
+ * which is NOT the same as an explicit `[]` and must never be defaulted to one.
+ *
+ * A RECURRING digest must not carry one absolute deadline, because every later fire would
+ * inherit the first occurrence's window. It records a policy instead: `cutoffOffsetMs`, the
+ * window length after each occurrence's start. Without one the fire fails closed rather than
+ * reusing a stale but still valid-looking deadline (bd pibot-sfsv review).
+ */
+export interface ScheduleDigestMetadata {
+  scope?: string[];
+  exclusions?: string[];
+  /** epoch ms by which results must land; correct only for the occurrence it was authored against */
+  cutoffAt?: number;
+  /** ms after each occurrence's start at which results are due (recurrence-aware policy) */
+  cutoffOffsetMs?: number;
+  /** IANA timezone the cutoff and occurrence identity are interpreted in */
+  timeZone?: string;
+  authorizedAt?: number;
+  authorization?: "scheduled" | "owner";
+}
+
 export interface Schedule {
   id: string;
   agentId: string;
@@ -25,6 +51,8 @@ export interface Schedule {
   kind: ScheduleKind;
   dueAt: number;
   repeat?: ScheduleRepeat;
+  /** structured contract for a scheduled research digest; absent on ordinary jobs */
+  digest?: ScheduleDigestMetadata;
   /** important items pierce snooze; notify marks an awareness-only wake (agent composes a due-notification instead of executing) */
   wake: "normal" | "important" | "notify";
   /** direct: host formats the ping. agent: full agent session composes it */

@@ -16,7 +16,13 @@
 // when the late result finally lands the verdict is recomputed from the SAME recorded searches
 // — no resubmission, and never a duplicate search for a subject that already ran.
 
-export type DigestSearchState = "completed" | "running" | "deferred" | "failed";
+/**
+ * `awaiting_owner` is the owner-wait phase: the run stopped to ask a scope question and
+ * has not started searching (bd pibot-sfsv, Nov 15 2026 — the scope question was asked
+ * at 07:00:23 and answered at 07:08:45, after the 8-minute task had already failed). It is
+ * distinct from `running`: research is NOT in progress while the owner is being asked.
+ */
+export type DigestSearchState = "completed" | "running" | "deferred" | "failed" | "awaiting_owner";
 
 export interface DigestSubjectSearch {
   /** subject id/label as recorded in the registry */
@@ -59,6 +65,7 @@ export function digestVerdict(subjects: DigestSubjectSearch[]): DigestVerdictVie
   const qualifiedTotal = completed.reduce((n, s) => n + Math.max(0, Math.trunc(s.qualified)), 0);
   const gaps = missed.map((s) => {
     const reason = s.state === "running" ? "search still running"
+      : s.state === "awaiting_owner" ? "waiting on the owner instead of searching"
       : s.state === "deferred" ? "not searched (deferred)"
       : "search failed";
     return `${s.subject}: ${reason}${s.note ? ` — ${s.note}` : ""}`;

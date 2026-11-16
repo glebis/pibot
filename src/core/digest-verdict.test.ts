@@ -37,6 +37,14 @@ describe("digest verdict (bd pibot-jiqv)", () => {
     expect(v.verdict).toBe("partial");
   });
 
+  it("keeps an owner-wait apart from research in progress, and from thin", () => {
+    // bd pibot-sfsv: the Nov 15 scope question was answered after the task had already failed.
+    const v = digestVerdict([s("a", "awaiting_owner", 0, "asked to confirm scope")]);
+    expect(v.verdict).toBe("unavailable");
+    expect(v.gaps).toEqual(["a: waiting on the owner instead of searching — asked to confirm scope"]);
+    expect(v.headline).not.toContain("Thin wire");
+  });
+
   it("reports a normal drop when searches completed with results", () => {
     const v = digestVerdict([s("ai-agents", "completed", 3), s("local-llms", "completed", 1)]);
     expect(v.verdict).toBe("drop");

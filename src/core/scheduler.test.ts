@@ -475,6 +475,33 @@ describe("Scheduler", () => {
     s.stop();
   });
 
+  it("gives each recurring fire its own occurrence snapshot while advancing dueAt", async () => {
+    // bd pibot-sfsv: the digest contract is derived from the pre-dispatch snapshot, because
+    // dueAt is advanced to the next occurrence once the delivery settles.
+    const snapshots: Array<{ dueAtAtFire?: number; dueAt: number }> = [];
+    const s = new Scheduler(dataDir, (job) => {
+      snapshots.push({ dueAtAtFire: job.firing?.dueAtAtFire, dueAt: job.dueAt });
+    });
+    const job = s.create({ ...makeJob({ repeat: { everyMs: 15 * 60_000 }, dueAt: Date.now() + 60_000 }) });
+    const firstOccurrence = Date.UTC(2026, 10, 16, 9, 0);
+    const secondOccurrence = Date.UTC(2026, 10, 17, 9, 0);
+    const fire = (s as unknown as { fire: (j: Schedule) => Promise<void> }).fire.bind(s);
+
+    job.dueAt = firstOccurrence;
+    await fire(job);
+    // the settled job has moved on to the following occurrence
+    expect(job.dueAt).toBeGreaterThan(firstOccurrence);
+    job.dueAt = secondOccurrence;
+    await fire(job);
+
+    expect(snapshots).toHaveLength(2);
+    // the snapshot names the occurrence that actually fired, which dueAt no longer does
+    expect(snapshots[0].dueAtAtFire).toBe(firstOccurrence);
+    expect(snapshots[1].dueAtAtFire).toBe(secondOccurrence);
+    expect(job.dueAt).not.toBe(secondOccurrence);
+    s.stop();
+  });
+
   it("persists jobs and snooze across restarts", () => {
     let s = new Scheduler(dataDir, () => {});
     const job = s.create({ ...makeJob({ dueAt: Date.now() + 3600e3 }) });

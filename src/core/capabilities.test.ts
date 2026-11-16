@@ -71,10 +71,12 @@ describe("capability registry", () => {
 
   it("keeps the digest verdict opt-in and refuses a thin claim for an unsearched subject", () => {
     const definition = CAPABILITY_REGISTRY.find((item) => item.id === "digest");
-    expect(definition).toMatchObject({ defaultEnabled: false, tools: ["digest_verdict", "digest_late_result"] });
+    expect(definition).toMatchObject({ defaultEnabled: false, tools: ["digest_verdict", "digest_late_result", "digest_scope_check"] });
     // the prompt is the part a model actually follows: it must forbid thin wording for a missed window
     expect(definition?.prompt).toContain("must never be reported as a thin day");
     expect(definition?.prompt).toContain("digest_late_result");
+    expect(definition?.prompt).toContain("digest_scope_check");
+    expect(definition?.prompt).toContain("contract");
     expect(resolveCapabilities(baseContext, [definition!]).ids).toEqual([]); // opt-in only
     expect(resolveCapabilities(baseContext, [definition!], ["digest"]).ids).toEqual(["digest"]);
   });
