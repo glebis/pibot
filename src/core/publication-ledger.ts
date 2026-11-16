@@ -28,12 +28,23 @@
 //  6. An accepted/queued submit needs the platform acknowledgement receipt and is still
 //     `unknown` until a real post id/url is confirmed. A confirmed outcome keeps the platform
 //     id/url. Historical posts are verified receipts or explicitly unverified history.
+//  7. Construction is itself a transaction under the same cross-process lock, and it writes only
+//     when it recovers an interrupted submit. A late starter can never flush a stale snapshot
+//     over a newer approval.
+//  8. Approval scope is checked against EVERY sibling of the same canonical source, not the
+//     first one, both when an intent is created/reused and at the final submit boundary. A
+//     `destinations: []` approval is an explicit cancel-all that revokes every pending
+//     destination and keeps already-submitted evidence.
+//  9. The read-only reconciliation bound is enforced before the read, with a durable exhausted
+//     state; `reconcileBudget(id)` lets a caller check it instead of reading and then failing.
 //
 // Activation: this is an opt-in source integration. Nothing in the repository calls it yet,
 // because the real posting route is an external browser skill (see the exact boundary in
 // src/plugins/exec-plugin.ts: `agent-browser --cdp 9240` drives the owner's posting profile).
 // Until that skill records approval + intent and checks `beginSubmit` before its Post click,
-// this is NOT an enforced fix; the receipt for this change says so explicitly.
+// this is NOT an enforced fix; the receipt for this change says so explicitly. The exec
+// allowlist cannot enforce it either: `click`, `press`, `fill` and `keyboard` are all legitimate
+// posting-loop steps, so no in-repo argv shape distinguishes the Post click from composing.
 
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
@@ -78,6 +89,10 @@ export interface PublicationApproval {
   recordedAt: number;
   /** owner-safe note, e.g. "restricted to Threads" */
   note?: string;
+  /** true when this approval is an explicit owner revocation of EVERY destination (`destinations: []`).
+   *  It is a normal, current scope that covers nothing: every pending intent is revoked and no
+   *  later commitIntent/beginSubmit may submit, while already-submitted evidence is retained. */
+  revokedAll?: boolean;
 }
 
 export interface PublicationConfirmation {
@@ -127,6 +142,8 @@ export interface PublicationRecord extends PublicationIdentity {
   revokedBySequence?: number;
   /** bounded read-only reconciliation attempts from `unknown` */
   reconcileAttempts?: number;
+  /** durable terminal marker: the bounded read-only budget is spent; manual review only */
+  reconcileExhausted?: boolean;
 }
 
 interface Persisted {
@@ -167,6 +184,79 @@ function mediaKey(value: string | undefined): string {
   return value ?? "";
 }
 
+function reconcileExhaustedMessage(attempts: number): string {
+  return `read-only reconciliation budget exhausted after ${attempts} attempts; manual review required, do not re-post`;
+}
+
+/** Whether one more read-only reconciliation read is allowed for a record. */
+export interface PublicationReconcileBudget {
+  /** false when the record id does not exist */
+  found: boolean;
+  /** true only for an `unknown` record still inside its durable budget */
+  allowed: boolean;
+  attempts: number;
+  maxAttempts: number;
+  /** durable terminal state (budget spent or explicitly marked); never auto-reset */
+  exhausted: boolean;
+}
+
+interface SiblingConflict {
+  record: PublicationRecord;
+  reason: string;
+}
+
+/**
+ * Every record for the same platform + account + canonical source is a SIBLING of a new content
+ * version. A submit is unsafe if ANY sibling may already have reached the platform:
+ * `published`, `submitting` or `unknown`. Checking only the FIRST sibling was the dkpg gap: a
+ * revoked v1 sibling could hide a published v2 sibling, and the approved v3 then submitted on top
+ * of a real post.
+ *
+ * `revoked` (only a never-submitted intent is revoked, so attempts stays 0) and `failed` (a
+ * definitive platform refusal) never put a post on the platform. They therefore do not block a
+ * NEW version — but only when the caller holds an explicit live approval for it
+ * (`explicitApproval`), which is the pre-existing guarantee. `intent` for different text is a
+ * changed-text retry and is always refused.
+ */
+function findSiblingConflict(
+  records: Iterable<PublicationRecord>,
+  identity: PublicationIdentity,
+  selfId: string,
+  explicitApproval: boolean,
+): SiblingConflict | undefined {
+  const key = postKey(identity);
+  const ownId = publicationOperationId(identity);
+  for (const record of records) {
+    if (record.id === selfId || record.id === ownId) continue;
+    if (postKey(record) !== key) continue;
+    switch (record.state) {
+      case "published":
+        return { record, reason: "this canonical source is already published under another content version; no second post" };
+      case "unknown":
+      case "submitting":
+        return { record, reason: "an earlier version of this canonical source has an unconfirmed submit; reconcile read-only before composing anything new" };
+      case "intent":
+        return { record, reason: "this canonical source was already attempted with different text; a changed-text retry is not permitted" };
+      case "revoked":
+        // Invariant: only an intent that never left `intent` is revoked, so nothing reached the
+        // platform. A record that somehow did submit is history, not a safe reuse.
+        if ((record.attempts ?? 0) > 0) {
+          return { record, reason: "an earlier version of this canonical source was already submitted; reconcile read-only before composing anything new" };
+        }
+        if (!explicitApproval) {
+          return { record, reason: "this canonical source was already attempted with different text; a changed-text retry needs an explicit approval" };
+        }
+        break;
+      case "failed":
+        if (!explicitApproval) {
+          return { record, reason: "this canonical source was already attempted with different text; a changed-text retry needs an explicit approval" };
+        }
+        break;
+    }
+  }
+  return undefined;
+}
+
 /** Does this approval authorize exactly this destination and content/media version? */
 export function approvalCovers(approval: PublicationApproval, identity: PublicationIdentity): boolean {
   if (identity.canonicalSource !== approval.canonicalSource) return false;
@@ -177,6 +267,9 @@ export function approvalCovers(approval: PublicationApproval, identity: Publicat
 
 /** Owner-safe explanation of why the live approval does not cover an operation. */
 function describeApprovalMismatch(approval: PublicationApproval, identity: PublicationIdentity): string {
+  if (approval.revokedAll || approval.destinations.length === 0) {
+    return `the latest approval (${approval.approvalRef}) revoked every destination for this canonical source; no submit is authorized`;
+  }
   const allowed = approval.destinations.map((d) => `${d.platform}/${d.account}`).join(", ");
   if (!approval.destinations.some((destination) => sameDestination(destination, identity))) {
     return `destination ${identity.platform}/${identity.account} is not in the latest approval scope (${approval.approvalRef}: ${allowed}); a newer restriction revoked it`;
@@ -191,6 +284,9 @@ export interface PublicationApprovalInput {
   canonicalSource: string;
   contentVersion: string;
   mediaVersion?: string;
+  /** The exact approved platform/account set. An empty array is an explicit owner revocation of
+   *  EVERY destination for this canonical source: it revokes every pending intent and refuses
+   *  every later submit, while retaining any already-submitted evidence. */
   destinations: PublicationDestination[];
   approvalRef: string;
   note?: string;
@@ -236,29 +332,52 @@ export class PublicationLedger {
   private records = new Map<string, PublicationRecord>();
   private approvals: PublicationApproval[] = [];
   private readonly now: () => number;
+  /** set by loadStore when an interrupted submit was recovered on this load */
+  private recoveredOnLoad = false;
 
   constructor(private readonly opts: PublicationLedgerOptions = {}) {
     this.now = opts.now ?? Date.now;
-    this.loadStore(true);
-    this.persist();
+    this.initialize();
+  }
+
+  /**
+   * Process start = one transaction under the SAME cross-process lock as approve/submit.
+   *
+   * The previous constructor read the store WITHOUT the lock, then wrote it back. Any other
+   * process that committed a newer approval between that read and the write had it silently
+   * overwritten by the stale snapshot. Initialization now takes the lock, re-reads the committed
+   * state, recovers an interrupted `submitting` row to `unknown`, and persists ONLY when that
+   * recovery actually changed something. With nothing to recover it never writes, so a late
+   * starter can never flush an older view over newer committed state.
+   */
+  private initialize(): void {
+    if (!this.opts.file) {
+      this.loadStore(false);
+      return;
+    }
+    this.withLock(() => {
+      if (this.recoveredOnLoad) this.persist();
+    }, { recover: true });
   }
 
   /**
    * Read the persisted store. `recoverInterrupted` is true only at process start: a record left
    * in `submitting` may belong to a process that died, so it becomes `unknown`. A mutation in a
    * live process must NOT apply that rewrite to another process's in-flight submit.
+   * Returns whether any recovery mutation was applied.
    */
-  private loadStore(recoverInterrupted: boolean): void {
+  private loadStore(recoverInterrupted: boolean): boolean {
     this.records.clear();
     this.approvals = [];
-    if (!this.opts.file) return;
+    this.recoveredOnLoad = false;
+    if (!this.opts.file) return false;
     let raw: string;
     try {
       raw = fs.readFileSync(this.opts.file, "utf8");
     } catch (error) {
       // Missing = no history yet. Any other read error must not be mistaken for "nothing
       // was ever published".
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
       throw error;
     }
     let stored: Partial<Persisted> & { version?: number };
@@ -279,6 +398,7 @@ export class PublicationLedger {
       this.approvals.push(approval);
     }
     this.approvals.sort((a, b) => a.sequence - b.sequence);
+    let recovered = false;
     for (const record of Array.isArray(stored.records) ? stored.records : []) {
       if (!record?.id || !record.platform || !record.account || !record.canonicalSource) continue;
       // A process that died mid-submit leaves `submitting`: the platform may have taken the
@@ -286,16 +406,20 @@ export class PublicationLedger {
       if (recoverInterrupted && record.state === "submitting") {
         record.state = "unknown";
         record.error = record.error ?? "process stopped during submit; publication unconfirmed";
+        recovered = true;
       }
       this.records.set(record.id, record);
     }
+    this.recoveredOnLoad = recovered;
+    return recovered;
   }
 
   /**
    * Run a mutation under the cross-process lock after reloading the committed state. The
    * caller's in-memory view is replaced, so it can never act on a stale approval/intent.
+   * `recover` is used only by initialization: it also applies the interrupted-submit rewrite.
    */
-  private withLock<T>(fn: () => T): T {
+  private withLock<T>(fn: () => T, opts: { recover?: boolean } = {}): T {
     const file = this.opts.file;
     if (!file) return fn();
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -324,7 +448,7 @@ export class PublicationLedger {
       }
     }
     try {
-      this.loadStore(false);
+      this.loadStore(opts.recover === true);
       return fn();
     } finally {
       try {
@@ -386,14 +510,19 @@ export class PublicationLedger {
     if (!input.canonicalSource?.trim()) throw new Error("a publication approval needs a canonical source");
     if (!input.contentVersion?.trim()) throw new Error("a publication approval needs the approved content version");
     if (!input.approvalRef?.trim()) throw new Error("a publication approval needs an approval reference");
+    if (!Array.isArray(input.destinations)) throw new Error("a publication approval needs a destination list");
     const destinations: PublicationDestination[] = [];
-    for (const destination of input.destinations ?? []) {
+    for (const destination of input.destinations) {
       if (!destination?.platform?.trim() || !destination?.account?.trim()) {
         throw new Error("a publication approval destination needs a platform and an account");
       }
       if (!destinations.some((existing) => sameDestination(existing, destination))) destinations.push({ ...destination });
     }
-    if (!destinations.length) throw new Error("a publication approval needs at least one destination");
+    // An EMPTY destination list is an explicit owner revocation of every destination for this
+    // canonical source — cancel-all. It is a real current scope that covers nothing, so every
+    // pending intent is revoked and no later submit is authorized. Already-submitted evidence is
+    // never rewritten (see the loop below).
+    const revokeAll = destinations.length === 0;
 
     const now = this.now();
     const sequence = (this.approvals.reduce((max, approval) => Math.max(max, approval.sequence), 0) || 0) + 1;
@@ -406,12 +535,13 @@ export class PublicationLedger {
       sequence,
       recordedAt: now,
       ...(input.note ? { note: input.note } : {}),
+      ...(revokeAll ? { revokedAll: true } : {}),
     };
     this.approvals.push(approval);
 
     for (const record of this.records.values()) {
       if (record.canonicalSource !== approval.canonicalSource) continue;
-      if (approvalCovers(approval, record)) {
+      if (!revokeAll && approvalCovers(approval, record)) {
         delete record.scopeSupersededBy;
         continue;
       }
@@ -486,6 +616,14 @@ export class PublicationLedger {
         if (!scope) {
           return { id, action: "suppress", record: { ...existing }, reason: "this intent was revoked by a newer approval and no current approval covers it" };
         }
+        // A sibling of ANY other content version may already have reached the platform (e.g. a
+        // revoked v1 sibling hiding a published v2). Re-authorizing this never-submitted row
+        // must not submit on top of a real post or an unconfirmed submit. `scope` is live here,
+        // so an explicitly approved never-submitted sibling may be replaced.
+        const conflict = findSiblingConflict(this.records.values(), identity, id, true);
+        if (conflict) {
+          return { id, action: "review", record: { ...conflict.record }, reason: conflict.reason };
+        }
         // A newer explicit approval re-authorized this destination/version. The revoked intent
         // was never submitted (attempts stays 0), so a single submit is now allowed.
         existing.state = "intent";
@@ -499,7 +637,12 @@ export class PublicationLedger {
         return { id, action: "submit", record: { ...existing } };
       }
       // state === "intent": a previous caller wrote intent but never submitted (crash before
-      // the click). Reuse the SAME intent; no duplicate row and no duplicate submit.
+      // the click). Reuse the SAME intent; no duplicate row and no duplicate submit. A sibling
+      // that already published/submitted still blocks it.
+      const intentConflict = findSiblingConflict(this.records.values(), identity, id, scope !== undefined);
+      if (intentConflict) {
+        return { id, action: "review", record: { ...intentConflict.record }, reason: intentConflict.reason };
+      }
       if (scope && existing.approvalVersion !== scope.sequence) {
         existing.approvalVersion = scope.sequence;
         existing.updatedAt = now;
@@ -512,23 +655,11 @@ export class PublicationLedger {
     // pick it up and submit it.
     if (scopeProblem) return { id, action: "suppress", reason: scopeProblem };
 
-    // Same canonical post, different content: a changed-text retry. Refuse rather than
-    // publish a second, differing post from an earlier approval.
-    const key = postKey(identity);
-    const sibling = [...this.records.values()].find((record) => postKey(record) === key);
-    // A sibling that never reached the platform and is now explicitly superseded by the live
-    // approval (revoked/failed) does not block the approved version. Anything that may have
-    // been sent still does: publishing differing text after an unconfirmed submit is exactly
-    // the duplicate this ledger prevents.
-    const siblingNeverSent = sibling && scope !== undefined && (sibling.state === "revoked" || sibling.state === "failed");
-    if (sibling && !siblingNeverSent) {
-      const reason = sibling.state === "published"
-        ? "this canonical source is already published under another content version; no second post"
-        : sibling.state === "unknown" || sibling.state === "submitting"
-          ? "an earlier version of this canonical source has an unconfirmed submit; reconcile read-only before composing anything new"
-          : "this canonical source was already attempted with different text; a changed-text retry is not permitted";
-      return { id, action: "review", record: { ...sibling }, reason };
-    }
+    // Same canonical post, different content: a changed-text retry. Refuse rather than publish
+    // a second, differing post from an earlier approval. EVERY sibling is checked, not just the
+    // first: a revoked v1 must never hide a published/unknown v2 for the same canonical source.
+    const conflict = findSiblingConflict(this.records.values(), identity, id, scope !== undefined);
+    if (conflict) return { id, action: "review", record: { ...conflict.record }, reason: conflict.reason };
 
     const record: PublicationRecord = {
       ...identity,
@@ -577,6 +708,24 @@ export class PublicationLedger {
         return false;
       }
       record.approvalVersion = scope.sequence;
+    }
+
+    // Final sibling check: no other content version of this canonical source may already have
+    // reached the platform. This closes the window between commitIntent and the click, e.g. an
+    // intent captured before a sibling was reconciled to `published`.
+    const conflict = findSiblingConflict(this.records.values(), record, id, scope !== undefined);
+    if (conflict) {
+      // Never submit automatically after historical uncertainty. A definitive `published`
+      // sibling also means this intent is superseded, so revoke it (it never submitted). For an
+      // unconfirmed sibling the intent stays unsubmitted and just remains blocked.
+      if (conflict.record.state === "published") {
+        const now = this.now();
+        record.state = "revoked";
+        record.revokedAt = now;
+        record.updatedAt = now;
+        this.persist();
+      }
+      return false;
     }
 
     record.state = "submitting";
@@ -705,7 +854,21 @@ export class PublicationLedger {
     const record = this.records.get(id);
     if (!record || record.state !== "unknown") return record ? { ...record } : undefined;
 
-    record.reconcileAttempts = (record.reconcileAttempts ?? 0) + 1;
+    const budget = this.reconcileBudgetFor(record, opts.maxAttempts);
+    if (!budget.allowed) {
+      // The bound is enforced HERE, not by rewriting the error after another read: an exhausted
+      // record is not incremented again and the caller is not given a fresh reason to read.
+      // This is a durable manual-review state with no automatic reset.
+      if (!record.reconcileExhausted) {
+        record.reconcileExhausted = true;
+        record.updatedAt = this.now();
+        record.error = reconcileExhaustedMessage(budget.attempts);
+        this.persist();
+      }
+      return { ...record };
+    }
+
+    record.reconcileAttempts = budget.attempts + 1;
     record.updatedAt = this.now();
 
     if (observed.found) {
@@ -720,16 +883,66 @@ export class PublicationLedger {
         evidence: "readback",
       };
       delete record.error;
+      delete record.reconcileExhausted;
       this.persist();
       return { ...record };
     }
 
-    const maxAttempts = opts.maxAttempts ?? this.opts.maxReconcileAttempts ?? 5;
-    record.error = maxAttempts > 0 && record.reconcileAttempts >= maxAttempts
-      ? `read-only reconciliation budget exhausted after ${record.reconcileAttempts} attempts; manual review required, do not re-post`
-      : "read-only reconciliation did not see the post yet; missing profile/history visibility does not prove it was not sent";
+    if (record.reconcileAttempts >= budget.maxAttempts) {
+      record.reconcileExhausted = true;
+      record.error = reconcileExhaustedMessage(record.reconcileAttempts);
+    } else {
+      record.error = "read-only reconciliation did not see the post yet; missing profile/history visibility does not prove it was not sent";
+    }
     this.persist();
     return { ...record };
+  }
+
+  /**
+   * May the caller perform ONE more read-only reconciliation for this record? Check this BEFORE
+   * the read (profile/post-history GET, etc.). The counter and bound are shared with `reconcile`,
+   * so a caller that obeys the predicate can never read past the budget, and `reconcile` itself
+   * refuses an over-budget read if it is called anyway.
+   */
+  reconcileBudget(id: string, opts: { maxAttempts?: number } = {}): PublicationReconcileBudget {
+    const record = this.peekRecord(id);
+    if (!record) return { found: false, allowed: false, attempts: 0, maxAttempts: 0, exhausted: true };
+    return { found: true, ...this.reconcileBudgetFor(record, opts.maxAttempts) };
+  }
+
+  /**
+   * Committed view of one record: the file is authoritative (every mutation persists atomically
+   * before returning), so a predicate used by a separate process does not depend on that
+   * instance having observed the latest write.
+   */
+  private peekRecord(id: string): PublicationRecord | undefined {
+    const file = this.opts.file;
+    if (!file) return this.records.get(id);
+    let raw: string;
+    try {
+      raw = fs.readFileSync(file, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
+    let stored: Partial<Persisted>;
+    try {
+      stored = JSON.parse(raw) as Partial<Persisted>;
+    } catch {
+      throw new Error("publication ledger is unreadable; refusing to treat existing publication history as empty");
+    }
+    const found = (Array.isArray(stored.records) ? stored.records : []).find((record) => record?.id === id);
+    return found ?? this.records.get(id);
+  }
+
+  private reconcileBudgetFor(
+    record: PublicationRecord,
+    maxAttemptsOverride: number | undefined,
+  ): { allowed: boolean; attempts: number; maxAttempts: number; exhausted: boolean } {
+    const maxAttempts = maxAttemptsOverride ?? this.opts.maxReconcileAttempts ?? 5;
+    const attempts = record.reconcileAttempts ?? 0;
+    const exhausted = record.reconcileExhausted === true || attempts >= maxAttempts;
+    return { allowed: record.state === "unknown" && !exhausted, attempts, maxAttempts, exhausted };
   }
 
   /**

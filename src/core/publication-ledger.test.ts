@@ -499,3 +499,232 @@ describe("publication ledger durability guards (bd pibot-dkpg)", () => {
     expect(ledger.beginSubmit(intent.id)).toBe(false);
   });
 });
+
+// ─── dkpg audit follow-up (findings 2–4) ─────────────────────────────────────
+//
+// Each fixture fails against the implementation the audit reviewed and passes now.
+
+describe("publication sibling scan across every content version (dkpg finding 2)", () => {
+  it("an approved v3 cannot submit when a revoked v1 hides a published v2 sibling", () => {
+    const ledger = new PublicationLedger();
+    // v1 never submitted, then revoked by the v2 approval.
+    ledger.recordApproval({ canonicalSource: CANONICAL, contentVersion: "v1", destinations: [THREADS], approvalRef: "owner:1" });
+    const v1 = ledger.commitIntent(threadsPost("v1"));
+    expect(v1.action).toBe("submit");
+    ledger.recordApproval({ canonicalSource: CANONICAL, contentVersion: "v2", destinations: [THREADS], approvalRef: "owner:2" });
+    expect(ledger.get(v1.id)?.state).toBe("revoked");
+
+    // v2 actually published.
+    const v2 = ledger.commitIntent(threadsPost("v2"));
+    expect(v2.action).toBe("submit");
+    expect(ledger.beginSubmit(v2.id)).toBe(true);
+    ledger.markPublished(v2.id, { postId: "17900000000000021" });
+
+    // A third approval authorizes v3. The revoked v1 sibling must not hide the published v2.
+    ledger.recordApproval({ canonicalSource: CANONICAL, contentVersion: "v3", destinations: [THREADS], approvalRef: "owner:3" });
+    const v3 = ledger.commitIntent(threadsPost("v3"));
+    expect(v3.action).toBe("review");
+    expect(v3.reason).toContain("already published under another content version");
+    expect(ledger.beginSubmit(v3.id)).toBe(false);
+    expect(ledger.list()).toHaveLength(2); // v1 + v2 only; no v3 intent written
+  });
+
+  it("reusing a revoked v1 after v2 published is refused instead of submitting", () => {
+    const ledger = new PublicationLedger();
+    ledger.recordApproval({ canonicalSource: CANONICAL, contentVersion: "v1", destinations: [THREADS], approvalRef: "owner:1" });
+    const v1 = ledger.commitIntent(threadsPost("v1"));
+    ledger.recordApproval({ canonicalSource: CANONICAL, contentVersion: "v2", destinations: [THREADS], approvalRef: "owner:2" });
+    const v2 = ledger.commitIntent(threadsPost("v2"));
+    ledger.beginSubmit(v2.id);
+    ledger.markPublished(v2.id, { postId: "17900000000000022" });
+    expect(ledger.get(v1.id)?.state).toBe("revoked");
+
+    // The owner re-approves the ORIGINAL v1 text. The revoked v1 row must not be resurrected
+    // into a second post next to the published v2.
+    ledger.recordApproval({ canonicalSource: CANONICAL, contentVersion: "v1", destinations: [THREADS], approvalRef: "owner:3" });
+    const reused = ledger.commitIntent(threadsPost("v1"));
+    expect(reused.action).toBe("review");
+    expect(reused.reason).toContain("already published under another content version");
+    expect(ledger.beginSubmit(v1.id)).toBe(false);
+    expect(ledger.get(v1.id)).toMatchObject({ state: "revoked", attempts: 0 });
+  });
+
+  it("refuses the final submit when a sibling was published after this intent was captured", () => {
+    const ledger = new PublicationLedger();
+    ledger.recordApproval({ canonicalSource: CANONICAL, contentVersion: "v2", destinations: [THREADS], approvalRef: "owner:2" });
+    const v2 = ledger.commitIntent(threadsPost("v2"));
+    expect(v2.action).toBe("submit");
+
+    // Synthetic persisted state: another content version of the same canonical source reached
+    // the platform while this intent waited. Written through the public API shape (a published
+    // row with its real receipt) so the final boundary sees a legitimate sibling.
+    const siblingIdentity = threadsPost("v1");
+    const siblingId = publicationOperationId(siblingIdentity);
+    (ledger as unknown as { records: Map<string, unknown> }).records.set(siblingId, {
+      ...siblingIdentity,
+      id: siblingId,
+      state: "published",
+      createdAt: 1,
+      updatedAt: 1,
+      attempts: 1,
+      confirmed: { postId: "17900000000000023", confirmedAt: 1, evidence: "platform_receipt" },
+    });
+
+    expect(ledger.beginSubmit(v2.id)).toBe(false);
+    expect(ledger.get(v2.id)).toMatchObject({ state: "revoked", attempts: 0 });
+  });
+
+  it("still allows a never-submitted sibling to be replaced by an explicitly approved version", () => {
+    const ledger = new PublicationLedger();
+    ledger.recordApproval({ canonicalSource: CANONICAL, contentVersion: "v1", destinations: [THREADS], approvalRef: "owner:1" });
+    ledger.commitIntent(threadsPost("v1")); // revoked below, never submitted
+    ledger.recordApproval({ canonicalSource: CANONICAL, contentVersion: "v2", destinations: [THREADS], approvalRef: "owner:2" });
+    const v2 = ledger.commitIntent(threadsPost("v2"));
+    expect(v2.action).toBe("submit");
+    expect(ledger.beginSubmit(v2.id)).toBe(true);
+  });
+
+  it("still refuses a changed-text retry when no explicit approval exists", () => {
+    // No approval at all: the pre-existing changed-text guard must keep refusing.
+    const ledger = new PublicationLedger();
+    const v1 = ledger.commitIntent(threadsPost("v1"));
+    expect(v1.action).toBe("submit");
+    const v2 = ledger.commitIntent(threadsPost("v2"));
+    expect(v2.action).toBe("review");
+    expect(v2.reason).toContain("changed-text retry");
+    expect(ledger.beginSubmit(v2.id)).toBe(false);
+  });
+
+  it("does not let an explicitly approved version slide past a definitively failed sibling without approval", () => {
+    const ledger = new PublicationLedger();
+    // A v1 attempt that the platform definitively refused, with no approval recorded.
+    const v1 = ledger.commitIntent(threadsPost("v1"));
+    ledger.beginSubmit(v1.id);
+    ledger.markFailed(v1.id, "platform rejected the operation");
+    expect(ledger.get(v1.id)?.state).toBe("failed");
+
+    const v2 = ledger.commitIntent(threadsPost("v2"));
+    expect(v2.action).toBe("review");
+    expect(v2.reason).toContain("explicit approval");
+
+    // With an explicit approval for v2 the retry is legitimate.
+    ledger.recordApproval({ canonicalSource: CANONICAL, contentVersion: "v2", destinations: [THREADS], approvalRef: "owner:9" });
+    const approved = ledger.commitIntent(threadsPost("v2"), { approvalRef: "owner:9" });
+    expect(approved.action).toBe("submit");
+    expect(ledger.beginSubmit(approved.id)).toBe(true);
+  });
+});
+
+describe("explicit cancel-all revocation (dkpg finding 3)", () => {
+  it("revokes every pending destination, persists, and refuses old-version attempts", () => {
+    const filePath = path.join(testTmpDir("pibot-publication-cancel-all-"), "publications.json");
+    const ledger = new PublicationLedger({ file: filePath });
+    ledger.recordApproval({ canonicalSource: CANONICAL, contentVersion: "v1", destinations: [THREADS, X], approvalRef: "owner:1" });
+    const threads = ledger.commitIntent(threadsPost("v1"));
+    const x = ledger.commitIntent(xPost("v1"));
+    expect([threads.action, x.action]).toEqual(["submit", "submit"]);
+
+    // Owner cancels everything for this canonical source: an explicit empty destination set.
+    const revoked = ledger.recordApproval({
+      canonicalSource: CANONICAL,
+      contentVersion: "v1",
+      destinations: [],
+      approvalRef: "owner:581260",
+      note: "cancel all publishing for this brief",
+    });
+    expect(revoked).toMatchObject({ revokedAll: true, destinations: [] });
+    expect(ledger.get(threads.id)).toMatchObject({ state: "revoked" });
+    expect(ledger.get(x.id)).toMatchObject({ state: "revoked" });
+
+    // Old callers holding a captured id/version still cannot submit.
+    expect(ledger.beginSubmit(threads.id)).toBe(false);
+    expect(ledger.beginSubmit(x.id)).toBe(false);
+    for (const [identity] of [[threadsPost("v1")], [xPost("v1")]] as const) {
+      const again = ledger.commitIntent(identity);
+      expect(again.action).toBe("suppress");
+      expect(again.reason).toContain("revoked every destination");
+    }
+
+    const reopened = new PublicationLedger({ file: filePath });
+    expect(reopened.currentApproval(CANONICAL)).toMatchObject({ approvalRef: "owner:581260", revokedAll: true });
+    expect(reopened.get(threads.id)?.state).toBe("revoked");
+    expect(reopened.beginSubmit(x.id)).toBe(false);
+    expect(reopened.commitIntent(xPost("v1")).action).toBe("suppress");
+  });
+
+  it("retains evidence of an already-submitted destination instead of pretending it was cancelled", () => {
+    const ledger = new PublicationLedger();
+    ledger.recordApproval({ canonicalSource: CANONICAL, contentVersion: "v1", destinations: [THREADS, X], approvalRef: "owner:1" });
+    const threads = ledger.commitIntent(threadsPost("v1"));
+    const x = ledger.commitIntent(xPost("v1"));
+    ledger.beginSubmit(x.id);
+    ledger.markPublished(x.id, { postId: "17900000000000031", url: "https://x.com/knower/31" });
+    ledger.beginSubmit(threads.id);
+    ledger.markUnconfirmed(threads.id, "click timed out");
+
+    ledger.recordApproval({ canonicalSource: CANONICAL, contentVersion: "v1", destinations: [], approvalRef: "owner:581261" });
+
+    expect(ledger.get(x.id)).toMatchObject({
+      state: "published",
+      attempts: 1,
+      scopeSupersededBy: 2,
+      confirmed: { postId: "17900000000000031" },
+    });
+    expect(ledger.get(threads.id)).toMatchObject({ state: "unknown", attempts: 1, scopeSupersededBy: 2 });
+    // Reconciliation is still allowed for the in-flight record; no new submit is.
+    expect(ledger.reconcile(threads.id, { found: true, postId: "17900000000000032" })?.state).toBe("published");
+    expect(ledger.beginSubmit(threads.id)).toBe(false);
+  });
+
+  it("a later explicit approval can still re-authorize after a cancel-all", () => {
+    const ledger = new PublicationLedger();
+    ledger.recordApproval({ canonicalSource: CANONICAL, contentVersion: "v1", destinations: [THREADS], approvalRef: "owner:1" });
+    const threads = ledger.commitIntent(threadsPost("v1"));
+    ledger.recordApproval({ canonicalSource: CANONICAL, contentVersion: "v1", destinations: [], approvalRef: "owner:2" });
+    expect(ledger.get(threads.id)?.state).toBe("revoked");
+
+    ledger.recordApproval({ canonicalSource: CANONICAL, contentVersion: "v1", destinations: [THREADS], approvalRef: "owner:3" });
+    const again = ledger.commitIntent(threadsPost("v1"));
+    expect(again.action).toBe("submit");
+    expect(ledger.beginSubmit(threads.id)).toBe(true);
+  });
+});
+
+describe("bounded reconciliation actually stops reading (dkpg finding 4)", () => {
+  it("refuses the read past the budget instead of only changing the message", () => {
+    const ledger = new PublicationLedger({ maxReconcileAttempts: 2 });
+    const intent = ledger.commitIntent(xPost());
+    ledger.beginSubmit(intent.id);
+    ledger.markUnconfirmed(intent.id, "timeout");
+
+    expect(ledger.reconcileBudget(intent.id)).toMatchObject({ allowed: true, attempts: 0, maxAttempts: 2, exhausted: false });
+    ledger.reconcile(intent.id, { found: false });
+    expect(ledger.reconcileBudget(intent.id)).toMatchObject({ allowed: true, attempts: 1 });
+    ledger.reconcile(intent.id, { found: false });
+    // Budget is now spent: the predicate refuses BEFORE any further read.
+    expect(ledger.reconcileBudget(intent.id)).toMatchObject({ allowed: false, attempts: 2, exhausted: true });
+
+    // Calling reconcile anyway must not increase the counter or perform another "read".
+    const blocked = ledger.reconcile(intent.id, { found: false });
+    expect(blocked).toMatchObject({ state: "unknown", reconcileAttempts: 2, reconcileExhausted: true });
+    expect(blocked?.error).toContain("budget exhausted");
+    expect(ledger.reconcile(intent.id, { found: false })?.reconcileAttempts).toBe(2);
+  });
+
+  it("keeps the exhausted state across restart and never resets it automatically", () => {
+    const filePath = path.join(testTmpDir("pibot-publication-reconcile-bound-"), "publications.json");
+    const first = new PublicationLedger({ file: filePath, maxReconcileAttempts: 1 });
+    const intent = first.commitIntent(xPost());
+    first.beginSubmit(intent.id);
+    first.markUnconfirmed(intent.id, "timeout");
+    first.reconcile(intent.id, { found: false });
+    expect(first.reconcileBudget(intent.id)).toMatchObject({ allowed: false, exhausted: true });
+
+    const reopened = new PublicationLedger({ file: filePath, maxReconcileAttempts: 1 });
+    expect(reopened.reconcileBudget(intent.id)).toMatchObject({ allowed: false, exhausted: true, attempts: 1 });
+    expect(reopened.reconcile(intent.id, { found: false })?.reconcileAttempts).toBe(1);
+    // A raised budget does not resurrect reads by itself; the durable exhaustion marker wins.
+    expect(reopened.reconcileBudget(intent.id, { maxAttempts: 99 })).toMatchObject({ allowed: false, exhausted: true });
+    expect(reopened.beginSubmit(intent.id)).toBe(false);
+  });
+});

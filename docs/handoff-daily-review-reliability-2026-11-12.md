@@ -178,11 +178,14 @@ Activation and live verification remain the owner's call; this is source + local
 
 | Check | Result |
 | --- | --- |
-| `npm test -- --configLoader runner` | 165 files, 3345 tests passed (16 Nov re-run) |
+| `npm test -- --configLoader runner` | 166 files, 3364 tests passed (16 Nov, after findings 1–4) |
 | `npm run typecheck` | passed (`tsc --noEmit`, no errors) |
 | `git diff --check` | passed (no whitespace errors) |
-| Targeted new suites | `publication-ledger.test.ts` — 29 passed; `media-geometry.test.ts` — 15 passed |
+| Targeted new suites | `publication-ledger.test.ts` — 40 passed; `publication-ledger-init.test.ts` — 8 passed (new); `media-geometry.test.ts` — 15 passed |
 | Targeted affected suites | `task-ledger.test.ts`, `tasks-plugin.test.ts` — 98 passed; `bot.test.ts` — 236 passed |
+
+The 8-test init suite spawns real `tsx` child processes (no network); it is the deterministic
+interleaving/restart coverage for finding 1 and was confirmed to fail on the audited constructor.
 
 Dependencies were installed only in this worktree from the existing lockfile
 (`npm ci --include=dev --ignore-scripts --prefer-offline`); manifests/lockfile unchanged.
@@ -212,6 +215,85 @@ Dependencies were installed only in this worktree from the existing lockfile
 - Real click remains an external private workflow: **accepted as a boundary, not a live fix**.
   No private skill was opened or modified; enforcement and live verification stay pending.
 
+## Second audit pass (current a43d596) — findings 1–5
+
+All source changes and synthetic tests only. No private skill, manifest, allowlist, vault,
+session, ledger, media or browser state was read or written; nothing was activated or live-verified.
+
+### 1 (P1) — constructor load-without-lock then persist — **fixed**
+Audited code: `constructor → loadStore(true)` (no lock) `→ persist()`. A process that started late
+could read an older snapshot and immediately write it back over a newer committed approval.
+Now `initialize()` is a transaction under the SAME cross-process lock as approve/submit: it
+re-reads committed state, recovers an interrupted `submitting` row to `unknown`, and persists
+**only when that recovery actually changed something**. With nothing to recover it never writes.
+- `src/core/publication-ledger.ts`: new `initialize()`, `withLock(..., {recover: true})`,
+  `loadStore` now returns whether recovery applied (`recoveredOnLoad`).
+- `src/core/publication-ledger-init.test.ts` (new, 8 tests, real subprocess fixtures via
+  `src/core/fixtures/publication-init.ts`): init writes nothing without recovery; a cooperating
+  commit cannot land inside the init transaction (lock serialization); a late-starting real
+  process keeps a newer approval; recovery defers to a live lock holder; restart keeps an
+  interrupted submit `unknown` and never re-submits.
+- Determinism: 6 of the 8 fail against the audited constructor (verified by temporarily restoring
+  `loadStore(true)+persist()`), including the interleaving case.
+
+### 2 (P1) — `commitIntent` first-sibling scan — **fixed**
+Audited code used `records.find(...)` over one sibling, so a revoked v1 sibling hid a published
+v2 and an approved v3 could submit on top of a real post; reusing a revoked v1 also bypassed it.
+Now `findSiblingConflict` scans **every** sibling for the same platform/account/canonical source
+and is applied to fresh intents, reused `intent` rows, re-authorized `revoked` rows and the
+`beginSubmit` final boundary. `published`/`submitting`/`unknown` always block. `revoked`/`failed`
+siblings (which never reached the platform as posts) are only replaceable with an explicit live
+approval, preserving the pre-existing changed-text guarantee.
+- Tests in `src/core/publication-ledger.test.ts`: “an approved v3 cannot submit when a revoked v1
+  hides a published v2 sibling”, “reusing a revoked v1 after v2 published is refused”, “refuses
+  the final submit when a sibling was published after this intent was captured”, plus preserved
+  no-approval changed-text and failed-sibling guards. The first three fail against the audited
+  `find` logic.
+
+### 3 (P2) — empty destinations rejected cancel-all — **fixed**
+`destinations: []` is now an explicit, durable owner revocation of EVERY destination for the
+canonical source (`revokedAll`). It revokes every pending `intent`, refuses later
+`commitIntent`/`beginSubmit` for old versions, survives restart, and never rewrites an
+already-submitted `submitting`/`unknown`/`published` row (which keeps `scopeSupersededBy` and its
+real receipt). A later explicit non-empty approval can re-authorize.
+- Tests: “revokes every pending destination, persists, and refuses old-version attempts”,
+  “retains evidence of an already-submitted destination instead of pretending it was cancelled”,
+  “a later explicit approval can still re-authorize after a cancel-all”. All three fail against
+  the audited `throw` on empty destinations.
+
+### 4 (P2) — reconciliation bound only changed the error — **fixed**
+The bound was applied after incrementing, so repeated calls kept counting and a caller still had
+a reason to read. Now the budget is checked **before** the counter/read: an exhausted record is
+not incremented again, gets a durable `reconcileExhausted` marker and a truthful manual-review
+error with no automatic reset. `reconcileBudget(id)` lets a caller test the bound before doing the
+read; it reads committed state from disk when a file is configured.
+- Tests: “refuses the read past the budget instead of only changing the message”, “keeps the
+  exhausted state across restart and never resets it automatically”. Both fail against the
+  audited increment-before-check behavior.
+
+### 5 — exact external Post click — **rejected as an in-repo enforcement point; boundary documented**
+There is no social publisher in this repository. The real Post click is produced by the external
+`browser-mate`/posting skill driving `agent-browser --cdp 9240`. The only in-repo control is
+`DEFAULT_EXEC_ALLOWLIST` in `src/plugins/exec-plugin.ts`, and its posting-loop table deliberately
+permits `click`, `dblclick`, `press`, `fill`, `type` and `keyboard` (see
+`src/plugins/exec-plugin.test.ts`, `click @e5` / `press Enter` are valid posting steps). No argv
+shape distinguishes “click Post” from “click into the composer”, so a repo-only guard here would
+either break the legitimately allowed loop or be trivially bypassed — a pretend enforcement point.
+I therefore left the pinned route and allowlist untouched and recorded the exact boundary instead
+(module header + this receipt). Enforcement requires the external skill to call
+`commitIntent`/`beginSubmit` before its Post click; that skill is outside this worktree and was
+neither opened nor modified.
+
+### Compatibility / integration notes (worktree-local only)
+- The shared checkout's `bot.ts`, `bot.test.ts` and `tasks-plugin.ts` moved since the original
+  snapshot; I did not read, compare or reconcile them, and this branch changes none of them in this
+  pass. All work here is confined to `publication-ledger.ts`, its two test files and one fixture.
+- `PublicationApproval` gained optional `revokedAll`; `PublicationRecord` gained optional
+  `reconcileExhausted`; `PublicationLedgerInput.destinations` now accepts `[]`. All existing
+  callers pass a non-empty list, so no other module is affected.
+- `reconcile` semantics tightened: an over-budget call no longer increments the counter. A caller
+  that relied on the increment to count its own reads must use `reconcileBudget`.
+
 ### Verification plan (owner/supervisor, after authorization)
 1. Wire the external posting skill to the contract above against a dedicated test ledger file.
 2. Replay the stale-both-platform/Threads-only scenario in dry-run: expect one X `suppress`, the
@@ -220,3 +302,6 @@ Dependencies were installed only in this worktree from the existing lockfile
 4. Confirm the ledger file is owner-only (0600) and the lock is released after each step.
 5. Only then treat the live duplicate-publication incident as mitigated; record the actual
    platform post ids in the ledger rather than inferring them from profile history.
+6. Confirm the skill calls `reconcileBudget(id)` before each read-only reconciliation and stops
+   when `allowed` is false (finding 4), and uses `destinations: []` for a cancel-all decision
+   rather than deleting the ledger (finding 3).
