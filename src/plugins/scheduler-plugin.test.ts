@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI, InlineExtension, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Scheduler } from "../core/scheduler.js";
+import { nextDailyAt } from "../core/util.js";
 import { schedulerPlugin } from "./scheduler-plugin.js";
 
 function factoryOf(ext: InlineExtension): (pi: ExtensionAPI) => void {
@@ -126,6 +127,38 @@ describe("scheduler plugin", () => {
     });
     const job = scheduler.list().find((j) => j.title === "digest with no exclusions");
     expect(job?.digest?.exclusions).toEqual([]);
+  });
+
+  it("converts an absolute deadline on a RECURRING digest into a per-occurrence policy", async () => {
+    const { tools } = pluginFor();
+    // The absolute deadline must fall after the first occurrence it is authored against.
+    const firstFire = nextDailyAt("07:00");
+    await tools.get("schedule_create")!.execute("t1", {
+      title: "daily digest", when: "daily at 07:00", kind: "task", delivery: "agent",
+      digestScope: ["ai-agents"], digestExclusions: ["ads"],
+      digestCutoffAt: firstFire + 30 * 60_000, digestTimeZone: "Europe/Berlin",
+    });
+    const job = scheduler.list().find((j) => j.title === "daily digest")!;
+    expect(job.repeat?.dailyAt).toBe("07:00");
+    expect(job.dueAt).toBe(firstFire);
+    expect(job.digest?.cutoffOffsetMs).toBe(30 * 60_000);
+    // the one absolute instant is never persisted on a recurring row
+    expect(job.digest?.cutoffAt).toBeUndefined();
+  });
+
+  it("records no absolute deadline for a recurring digest without a derivable policy", async () => {
+    const { tools } = pluginFor();
+    const before = Date.now();
+    await tools.get("schedule_create")!.execute("t1", {
+      title: "recurring digest without policy", when: "daily at 07:00", kind: "task", delivery: "agent",
+      digestScope: ["ai-agents"], digestExclusions: [],
+      // already in the past relative to the next fire → no offset can be derived
+      digestCutoffAt: before - 60_000, digestTimeZone: "Europe/Berlin",
+    });
+    const job = scheduler.list().find((j) => j.title === "recurring digest without policy")!;
+    expect(job.digest?.cutoffOffsetMs).toBeUndefined();
+    expect(job.digest?.cutoffAt).toBeUndefined();
+    expect(job.digest?.exclusions).toEqual([]);
   });
 
   it("shows and resumes an automatically paused schedule", async () => {

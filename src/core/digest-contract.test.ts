@@ -11,6 +11,7 @@ import {
   normalizeContract,
   scheduledDigestBrief,
   scopeConfirmationRequired,
+  scopeRecordFromNormalized,
   uniqueSubjects,
   type DigestContract,
 } from "./digest-contract.js";
@@ -415,6 +416,193 @@ describe("contractFromSchedule — derive only what the committed schedule recor
       { timeZone: CET },
     );
     expect(n.contract?.timeZone).toBe(CET);
+  });
+});
+
+describe("contractFromSchedule — recurrence-aware cutoff policy (review blocker 1)", () => {
+  const daily = { dailyAt: "07:00" };
+  const nov16Fire = Date.UTC(2026, 10, 16, 6, 0); // 07:00 CET
+  const nov17Fire = Date.UTC(2026, 10, 17, 6, 0);
+  const offset = 30 * 60_000;
+
+  const recurring = (over: Partial<{ cutoffOffsetMs: number }> = {}) => ({
+    id: "sc_daily",
+    dueAt: nov16Fire,
+    repeat: daily,
+    digest: { scope: ["ai-agents"], exclusions: [], timeZone: CET, cutoffOffsetMs: offset, ...over },
+  });
+
+  it("derives a fresh deadline and occurrence key for each successive daily fire", () => {
+    const day1 = contractFromSchedule(recurring(), { occurrenceAt: nov16Fire });
+    const day2 = contractFromSchedule(recurring(), { occurrenceAt: nov17Fire });
+    expect(day1.contract?.cutoffAt).toBe(nov16Fire + offset);
+    expect(day2.contract?.cutoffAt).toBe(nov17Fire + offset);
+    expect(day1.contract?.cutoffAt).not.toBe(day2.contract?.cutoffAt);
+    expect(contractOccurrenceKey(day1.contract!)).toBe("sc_daily@2026-11-16");
+    expect(contractOccurrenceKey(day2.contract!)).toBe("sc_daily@2026-11-17");
+  });
+
+  it("ignores an absolute deadline on a recurring row and fails closed instead", () => {
+    // The reviewed defect: a Nov 16 absolute cutoff persisted across the Nov 17 fire.
+    const stale = Date.UTC(2026, 10, 16, 6, 30);
+    const n = contractFromSchedule(
+      { id: "sc_daily", dueAt: nov17Fire, repeat: daily, digest: { scope: ["ai-agents"], exclusions: [], timeZone: CET, cutoffAt: stale } },
+      { occurrenceAt: nov17Fire },
+    );
+    expect(n.contract).toBeUndefined();
+    expect(n.gaps.map((g) => g.code)).toContain("no-recurrence-cutoff-policy");
+    // the stale absolute deadline is recorded as known, but never presented as usable
+    expect(n.known.cutoffAt).toBeUndefined();
+  });
+
+  it("fails closed with incomplete metadata when a recurring digest records no policy", () => {
+    const brief = scheduledDigestBrief(
+      { id: "sc_daily", dueAt: nov17Fire, repeat: daily, digest: { scope: ["ai-agents"], exclusions: ["ads"], timeZone: CET } },
+      { occurrenceAt: nov17Fire },
+    );
+    expect(brief).toContain("no-recurrence-cutoff-policy");
+    expect(brief).toContain('"exclusions":["ads"]');
+    expect(brief).toContain("INCOMPLETE");
+  });
+
+  it("rejects a non-positive offset", () => {
+    const n = contractFromSchedule(recurring({ cutoffOffsetMs: 0 }), { occurrenceAt: nov16Fire });
+    expect(n.contract).toBeUndefined();
+    expect(n.gaps.map((g) => g.code)).toContain("invalid-cutoff-policy");
+  });
+
+  it("keeps distinct occurrences across a DST transition and local midnight boundaries", () => {
+    // Europe/Berlin leaves DST on 2026-10-25; a 07:00 local daily fire is 05:00Z before and 06:00Z after.
+    const beforeDst = Date.UTC(2026, 9, 24, 5, 0);
+    const afterDst = Date.UTC(2026, 9, 25, 6, 0);
+    const a = contractFromSchedule(recurring(), { occurrenceAt: beforeDst });
+    const b = contractFromSchedule(recurring(), { occurrenceAt: afterDst });
+    expect(contractOccurrenceKey(a.contract!)).toBe("sc_daily@2026-10-24");
+    expect(contractOccurrenceKey(b.contract!)).toBe("sc_daily@2026-10-25");
+    expect(a.contract?.cutoffAt).toBe(beforeDst + offset);
+    expect(b.contract?.cutoffAt).toBe(afterDst + offset);
+    // a fire near local midnight still names the local calendar day, not the UTC day
+    const nearMidnight = Date.UTC(2026, 10, 16, 23, 30); // 00:30 CET on Nov 17
+    expect(contractOccurrenceKey(contractFromSchedule(recurring(), { occurrenceAt: nearMidnight }).contract!))
+      .toBe("sc_daily@2026-11-17");
+  });
+
+  it("keeps the original fire's identity immutable for a late result", () => {
+    const original = contractFromSchedule(recurring(), { occurrenceAt: nov16Fire }).contract!;
+    const next = contractFromSchedule(recurring(), { occurrenceAt: nov17Fire }).contract!;
+    expect(contractFingerprint(original)).not.toBe(contractFingerprint(next));
+    expect(contractOccurrenceKey(original)).not.toBe(contractOccurrenceKey(next));
+  });
+
+  it("derives distinct occurrences for a weekly schedule across consecutive weeks", () => {
+    const weekly = { weekdays: [1], dailyAt: "07:00" }; // Mondays 07:00 CET
+    const week1 = contractFromSchedule(
+      { id: "sc_weekly", dueAt: nov16Fire, repeat: weekly, digest: { scope: ["a"], exclusions: [], timeZone: CET, cutoffOffsetMs: offset } },
+      { occurrenceAt: nov16Fire },
+    );
+    const week2 = contractFromSchedule(
+      { id: "sc_weekly", dueAt: nov16Fire + 7 * 86400e3, repeat: weekly, digest: { scope: ["a"], exclusions: [], timeZone: CET, cutoffOffsetMs: offset } },
+      { occurrenceAt: nov16Fire + 7 * 86400e3 },
+    );
+    expect(contractOccurrenceKey(week1.contract!)).toBe("sc_weekly@2026-11-16");
+    expect(contractOccurrenceKey(week2.contract!)).toBe("sc_weekly@2026-11-23");
+    expect(week1.contract?.cutoffAt).not.toBe(week2.contract?.cutoffAt);
+  });
+
+  it("still accepts a one-shot absolute deadline without a policy", () => {
+    const n = contractFromSchedule({
+      id: "sc_once",
+      dueAt: nov16Fire,
+      digest: { scope: ["a"], exclusions: [], cutoffAt: nov16Fire + offset, timeZone: CET },
+    });
+    expect(n.contract?.cutoffAt).toBe(nov16Fire + offset);
+  });
+});
+
+describe("known constraints survive a fatal normalization gap (review blocker 2)", () => {
+  const requested = ["ads"];
+
+  it("keeps a declared exclusion when the deadline is invalid", () => {
+    const n = normalizeContract({
+      workflowId: "w",
+      scope: ["agents", "ads"],
+      exclusions: ["ads"],
+      cutoffAt: Number.NaN,
+      timeZone: CET,
+    });
+    expect(n.contract).toBeUndefined();
+    expect(n.known.exclusions).toEqual(["ads"]);
+    expect(n.known.cutoffAt).toBeUndefined();
+    const check = scopeConfirmationRequired(scopeRecordFromNormalized(n), requested);
+    expect(check.decision).toBe("excluded");
+    expect(check.required).toBe(false);
+  });
+
+  it("keeps a declared exclusion when the timezone is unknown", () => {
+    const n = normalizeContract({ workflowId: "w", scope: ["agents", "ads"], exclusions: ["ads"], cutoffAt: CUTOFF, timeZone: "Mars/Olympus" });
+    expect(n.contract).toBeUndefined();
+    const check = scopeConfirmationRequired(scopeRecordFromNormalized(n), requested);
+    expect(check.decision).toBe("excluded");
+  });
+
+  it("keeps a declared exclusion when the scope contradicts it", () => {
+    const n = normalizeContract({ workflowId: "w", scope: ["agents", "ads"], exclusions: ["ads"], cutoffAt: CUTOFF, timeZone: CET });
+    expect(n.gaps.map((g) => g.code)).toEqual(["scope-exclusion-conflict"]);
+    const check = scopeConfirmationRequired(scopeRecordFromNormalized(n), requested);
+    expect(check.decision).toBe("excluded");
+    expect(check.reason).not.toContain("already authorizes");
+  });
+
+  it("keeps an exclusion-only record without inventing a scope", () => {
+    const n = normalizeContract({ exclusions: ["ads"] });
+    expect(n.contract).toBeUndefined();
+    expect(n.known.scope).toEqual([]);
+    expect(n.known.exclusions).toEqual(["ads"]);
+    const check = scopeConfirmationRequired(scopeRecordFromNormalized(n), requested);
+    expect(check.decision).toBe("excluded");
+  });
+
+  it("still requires authority for an unrecorded subject after a fatal gap", () => {
+    const n = normalizeContract({ workflowId: "w", scope: ["agents"], exclusions: ["ads"], cutoffAt: Number.NaN, timeZone: CET });
+    const check = scopeConfirmationRequired(scopeRecordFromNormalized(n), ["brand-new"]);
+    expect(check.decision).toBe("needs-authority");
+    expect(check.required).toBe(true);
+  });
+
+  it("never fabricates a missing cutoff or timezone in the known constraints", () => {
+    const n = normalizeContract({ workflowId: "w", scope: ["agents"], exclusions: ["ads"] });
+    expect(n.known.cutoffAt).toBeUndefined();
+    expect(n.known.timeZone).toBeUndefined();
+    expect(n.gaps.map((g) => g.code)).toEqual(["no-cutoff", "no-timezone"]);
+  });
+
+  it("never certifies a scope from an incomplete contract", () => {
+    const n = normalizeContract({ workflowId: "w", scope: ["agents"], exclusions: [], cutoffAt: Number.NaN, timeZone: CET });
+    const check = scopeConfirmationRequired(scopeRecordFromNormalized(n), ["agents"]);
+    expect(check.decision).toBe("needs-authority");
+    expect(check.blocked).toBe(true);
+    expect(check.reason).toContain("incomplete");
+  });
+
+  it("certifies a scope only from a usable contract", () => {
+    const n = normalizeContract({ workflowId: "w", scope: ["agents"], exclusions: [], cutoffAt: CUTOFF, timeZone: CET });
+    const check = scopeConfirmationRequired(scopeRecordFromNormalized(n), ["agents"]);
+    expect(check.decision).toBe("authorized");
+    expect(check.required).toBe(false);
+  });
+
+  it("forwards the recorded exclusions and explicit gaps through an incomplete brief", () => {
+    const brief = scheduledDigestBrief(
+      { id: "sc_igkw5m", dueAt: CUTOFF, digest: { scope: ["agents", "ads"], exclusions: ["ads"], timeZone: CET } },
+      { occurrenceAt: CUTOFF },
+    );
+    expect(brief).toContain('"scope":["agents","ads"]');
+    expect(brief).toContain('"exclusions":["ads"]');
+    expect(brief).toContain("no-cutoff");
+    expect(brief).toContain("INCOMPLETE");
+    expect(brief).not.toContain('"cutoffAt"');
+    expect(brief).not.toContain('"exclusions":[]');
+    expect(brief).toContain("do NOT invent a missing value");
   });
 });
 

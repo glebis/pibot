@@ -394,3 +394,179 @@ describe("scheduled digest contract (bd pibot-sfsv)", () => {
     expect(r.details).toMatchObject({ duplicateSummary: false, verdict: "drop", settled: true });
   });
 });
+
+describe("recurring occurrences keep distinct identities (review blocker 1)", () => {
+  let agentDir: string;
+  let tools: Map<string, Tool>;
+  const NOV16 = Date.UTC(2026, 10, 16, 6, 0);
+  const NOV17 = Date.UTC(2026, 10, 17, 6, 0);
+  const OFFSET = 30 * 60_000;
+  const contractFor = (occurrenceAt: number) => ({
+    workflowId: "sc_daily",
+    scope: ["ai-agents"],
+    exclusions: [] as string[],
+    occurrenceAt,
+    cutoffAt: occurrenceAt + OFFSET,
+    timeZone: "Europe/Berlin",
+    authorization: "scheduled" as const,
+  });
+
+  beforeEach(() => {
+    agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-digest-recurring-"));
+    const { pi, tools: t } = captureTools();
+    factoryOf(digestPlugin({ agentId: "knower", agentDir, now: () => NOV16 + 60_000 }))(pi);
+    tools = t;
+  });
+  afterEach(() => { fs.rmSync(agentDir, { recursive: true, force: true }); });
+
+  const call = (name: string, args: Record<string, unknown>) =>
+    tools.get(name)!.execute("t", args) as Promise<{ content: Array<{ text: string }>; details: Record<string, unknown> }>;
+
+  it("keeps the ORIGINAL fire's identity when its late result lands", async () => {
+    await call("digest_verdict", {
+      subjects: [{ subject: "ai-agents", state: "running" }],
+      contract: contractFor(NOV16),
+    });
+    const r = await call("digest_late_result", {
+      subjects: [{ subject: "ai-agents", state: "completed", qualified: 2 }],
+      contract: contractFor(NOV16),
+    });
+    expect(r.details).toMatchObject({ ok: true, changed: true, verdict: "drop" });
+    const stored = JSON.parse(fs.readFileSync(path.join(agentDir, "state", "digest-verdict.json"), "utf8"));
+    expect(stored.occurrence).toBe("sc_daily@2026-11-16");
+    expect(stored.contract.occurrenceAt).toBe(NOV16);
+    expect(stored.contract.cutoffAt).toBe(NOV16 + OFFSET);
+  });
+
+  it("refuses to fold a later occurrence's result into the original fire", async () => {
+    await call("digest_verdict", {
+      subjects: [{ subject: "ai-agents", state: "running" }],
+      contract: contractFor(NOV16),
+    });
+    const r = await call("digest_late_result", {
+      subjects: [{ subject: "ai-agents", state: "completed", qualified: 2 }],
+      contract: contractFor(NOV17),
+    });
+    expect(r.details).toMatchObject({ ok: false, reason: "contract-mismatch" });
+    const stored = JSON.parse(fs.readFileSync(path.join(agentDir, "state", "digest-verdict.json"), "utf8"));
+    expect(stored.contract.occurrenceAt).toBe(NOV16);
+  });
+
+  it("does not suppress the next occurrence's identical verdict as a duplicate summary", async () => {
+    const subjects = [{ subject: "ai-agents", state: "completed", qualified: 0 }];
+    const first = await call("digest_verdict", { subjects, contract: contractFor(NOV16) });
+    expect(first.details).toMatchObject({ duplicateSummary: false, settled: true });
+    const second = await call("digest_verdict", { subjects, contract: contractFor(NOV17) });
+    expect(second.details).toMatchObject({ duplicateSummary: false, settled: true });
+    const stored = JSON.parse(fs.readFileSync(path.join(agentDir, "state", "digest-verdict.json"), "utf8"));
+    expect(stored.occurrence).toBe("sc_daily@2026-11-17");
+  });
+});
+
+describe("known constraints survive an invalid contract (review blocker 2)", () => {
+  let agentDir: string;
+  let tools: Map<string, Tool>;
+  const NOW = Date.UTC(2026, 10, 15, 7, 8, 30);
+  const CUTOFF = Date.UTC(2026, 10, 15, 7, 0);
+
+  const CONTRACT = {
+    workflowId: "sc_igkw5m",
+    scope: ["agents", "ads"],
+    exclusions: ["ads"],
+    cutoffAt: CUTOFF,
+    timeZone: "Europe/Berlin",
+    authorization: "scheduled" as const,
+  };
+
+  beforeEach(() => {
+    agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-digest-known-"));
+    const { pi, tools: t } = captureTools();
+    factoryOf(digestPlugin({ agentId: "knower", agentDir, now: () => NOW }))(pi);
+    tools = t;
+  });
+  afterEach(() => { fs.rmSync(agentDir, { recursive: true, force: true }); });
+
+  const call = (name: string, args: Record<string, unknown>) =>
+    tools.get(name)!.execute("t", args) as Promise<{ content: Array<{ text: string }>; details: Record<string, unknown> }>;
+
+  it("blocks an excluded subject when the deadline is invalid instead of asking to authorize it", async () => {
+    const r = await call("digest_scope_check", {
+      subjects: ["ads"],
+      contract: { ...CONTRACT, cutoffAt: Number.NaN },
+    });
+    expect(r.details).toMatchObject({ decision: "excluded", blocked: true, required: false, excluded: ["ads"], contractUsable: false });
+    expect(r.details.gapCodes).toContain("no-cutoff");
+    expect(r.content[0].text).toContain("Scope blocked");
+    expect(r.content[0].text).not.toContain("Scope confirmation required");
+  });
+
+  it("blocks an excluded subject when the timezone is unknown", async () => {
+    const r = await call("digest_scope_check", {
+      subjects: ["ads"],
+      contract: { ...CONTRACT, timeZone: "Mars/Olympus" },
+    });
+    expect(r.details).toMatchObject({ decision: "excluded", blocked: true, required: false, excluded: ["ads"] });
+    expect(r.details.gapCodes).toContain("invalid-timezone");
+    expect(r.content[0].text).toContain("Scope blocked");
+  });
+
+  it("blocks an excluded subject when the scope contradicts the exclusion", async () => {
+    const r = await call("digest_scope_check", { subjects: ["ads"], contract: CONTRACT });
+    expect(r.details).toMatchObject({ decision: "excluded", blocked: true, required: false });
+    expect(r.details.gapCodes).toContain("scope-exclusion-conflict");
+    expect(r.content[0].text).not.toContain("already authorizes");
+  });
+
+  it("keeps a mixed allowed+excluded request blocked for an invalid contract", async () => {
+    const r = await call("digest_scope_check", {
+      subjects: ["agents", "ads"],
+      contract: { ...CONTRACT, cutoffAt: Number.NaN },
+    });
+    expect(r.details).toMatchObject({ decision: "excluded", blocked: true, required: false, excluded: ["ads"] });
+    expect(r.content[0].text).not.toContain("Scope confirmation required");
+  });
+
+  it("blocks exclusions-only input without inventing a scope", async () => {
+    const { workflowId: _w, scope: _s, ...exclusionsOnly } = CONTRACT;
+    const r = await call("digest_scope_check", { subjects: ["ads"], contract: exclusionsOnly });
+    expect(r.details).toMatchObject({ decision: "excluded", blocked: true, required: false, excluded: ["ads"] });
+    expect(r.details.gapCodes).toContain("no-scope");
+  });
+
+  it("still asks for an unrecorded subject when the contract is invalid", async () => {
+    const r = await call("digest_scope_check", {
+      subjects: ["brand-new"],
+      contract: { ...CONTRACT, cutoffAt: Number.NaN },
+    });
+    expect(r.details).toMatchObject({ decision: "needs-authority", blocked: true, required: true });
+    expect(r.content[0].text).toContain("Scope confirmation required");
+  });
+
+  it("keeps the recorded exclusion visible when a verdict is refused for an invalid deadline", async () => {
+    const r = await call("digest_verdict", {
+      subjects: [{ subject: "ads", state: "completed", qualified: 1 }],
+      contract: { ...CONTRACT, cutoffAt: Number.NaN },
+    });
+    expect(r.details).toMatchObject({ ok: false, verdict: "unavailable" });
+    expect(r.details.gapCodes).toContain("no-cutoff");
+    expect(r.details.scopeCheck).toMatchObject({ decision: "excluded", blocked: true });
+    expect(r.content[0].text).toContain("Scope blocked");
+  });
+
+  it("does not record a verdict for an invalid contract", async () => {
+    await call("digest_verdict", {
+      subjects: [{ subject: "ads", state: "completed", qualified: 1 }],
+      contract: { ...CONTRACT, timeZone: "Mars/Olympus" },
+    });
+    expect(fs.existsSync(path.join(agentDir, "state", "digest-verdict.json"))).toBe(false);
+  });
+
+  it("keeps the fixed valid-contract exclusion behavior unchanged", async () => {
+    // a valid contract with a non-conflicting exclusion still blocks the excluded subject
+    const valid = { ...CONTRACT, scope: ["agents"] };
+    const r = await call("digest_scope_check", { subjects: ["ads"], contract: valid });
+    expect(r.details).toMatchObject({ decision: "excluded", blocked: true, required: false, excluded: ["ads"], contractUsable: true });
+    expect(r.details.gapCodes).toEqual([]);
+    expect(r.details.occurrence).toBe("sc_igkw5m@2026-11-15");
+  });
+});

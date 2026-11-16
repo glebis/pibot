@@ -17,6 +17,7 @@ import {
   mergeRecorded,
   normalizeContract,
   scopeConfirmationRequired,
+  scopeRecordFromNormalized,
   subjectKey,
   type DigestContract,
   type DigestPhase,
@@ -79,6 +80,7 @@ const CONTRACT_SCHEMA = Type.Object({
   scope: Type.Array(Type.String(), { minItems: 0, description: "Subjects authorized for this occurrence" }),
   exclusions: Type.Optional(Type.Array(Type.String(), { description: "Subjects the owner explicitly excluded. Pass [] when none were excluded; OMIT it only when exclusions were never captured — then coverage is incomplete" })),
   cutoffAt: Type.Number({ description: "Epoch ms by which results had to land; later evidence is a late reply, not a new search" }),
+  occurrenceAt: Type.Optional(Type.Number({ description: "When THIS occurrence started (epoch ms). Names the occurrence so a recurring schedule's later fire is not confused with an earlier one; keep it unchanged" })),
   timeZone: Type.String({ description: "IANA timezone the cutoff is expressed in, e.g. Europe/Berlin" }),
   authorizedAt: Type.Optional(Type.Number({ description: "When the scope was authorized (epoch ms)" })),
   authorization: Type.Optional(Type.Union([Type.Literal("scheduled"), Type.Literal("owner")], { description: "Who authorized the scope. A scheduled scope needs no reconfirmation" })),
@@ -146,7 +148,7 @@ export function digestPlugin(deps: DigestPluginDeps): InlineExtension {
           subjects: Type.Array(SUBJECT_SCHEMA, { minItems: 0, description: "One entry per active research subject" }),
           contract: Type.Optional(CONTRACT_SCHEMA),
         }),
-        async execute(_toolCallId, params) {
+        async execute(_toolCallId, params): Promise<{ content: Array<{ type: "text"; text: string }>; details: Record<string, unknown> }> {
           const subjects = normalizeSubjects(params.subjects);
           const stored = params.contract ? normalizeContract(params.contract as Partial<DigestContract>) : undefined;
           let view: DigestVerdictView;
@@ -165,9 +167,21 @@ export function digestPlugin(deps: DigestPluginDeps): InlineExtension {
             // instead of inventing a scope or a window (bd pibot-sfsv).
             if (!stored.contract) {
               const detail = stored.gaps.map((gap) => gap.detail).join("; ");
+              // Known constraints survive the failure: an exclusion the owner already declared
+              // still forbids the subject, and a recorded scope is still authoritative. Nothing
+              // missing is invented, so the caller can act on the prohibition without a verdict.
+              const scopeRecord = scopeRecordFromNormalized(stored);
+              const scopeCheck = scopeConfirmationRequired(scopeRecord, subjects.map((entry) => entry.subject));
               return {
-                content: [{ type: "text", text: `Cannot record a digest verdict: the scheduled contract is incomplete (${detail}).` }],
-                details: { ok: false, verdict: "unavailable", gaps: stored.gaps.map((gap) => gap.detail) },
+                content: [{ type: "text", text: `Cannot record a digest verdict: the scheduled contract is incomplete (${detail}).${scopeCheck.decision === "excluded" ? ` Scope blocked: ${scopeCheck.reason}.` : ""}` }],
+                details: {
+                  ok: false,
+                  verdict: "unavailable",
+                  gaps: stored.gaps.map((gap) => gap.detail),
+                  gapCodes: stored.gaps.map((gap) => gap.code),
+                  known: stored.known,
+                  scopeCheck,
+                },
               };
             }
             const result = contractVerdict(stored.contract, subjects, { now: (deps.now ?? Date.now)() });
@@ -292,13 +306,32 @@ export function digestPlugin(deps: DigestPluginDeps): InlineExtension {
           contract: Type.Optional(CONTRACT_SCHEMA),
         }),
         async execute(_toolCallId, params) {
-          const stored = params.contract ? normalizeContract(params.contract as Partial<DigestContract>).contract : recorded(params.workflowId);
-          const check = scopeConfirmationRequired(stored, params.subjects);
+          // An INVALID inline contract still recorded a scope and possibly exclusions. Falling
+          // back to "no contract" would report needs-authority and lose a known prohibition
+          // (bd pibot-sfsv review), so the recorded constraints are judged even when the
+          // deadline or timezone is unusable. A previously stored contract is only consulted
+          // when no inline contract was supplied at all.
+          let source: Parameters<typeof scopeConfirmationRequired>[0];
+          let contract: DigestContract | undefined;
+          let gapCodes: string[] = [];
+          if (params.contract) {
+            const normalized = normalizeContract(params.contract as Partial<DigestContract>);
+            source = scopeRecordFromNormalized(normalized);
+            contract = normalized.contract;
+            gapCodes = normalized.gaps.map((gap) => gap.code);
+          } else {
+            contract = recorded(params.workflowId);
+            source = contract;
+          }
+          const check = scopeConfirmationRequired(source, params.subjects);
+          const incompleteNote = gapCodes.length
+            ? ` The contract is incomplete (${gapCodes.join(", ")}), so only the recorded constraints are judged.`
+            : "";
           const text = check.decision === "excluded"
-            ? `Scope blocked: ${check.reason}. Do not search or ask to reconfirm the excluded subject(s).`
+            ? `Scope blocked: ${check.reason}. Do not search or ask to reconfirm the excluded subject(s).${incompleteNote}`
             : check.decision === "needs-authority"
-              ? `Scope confirmation required: ${check.reason}.`
-              : `No scope confirmation needed: ${check.reason}.`;
+              ? `Scope confirmation required: ${check.reason}.${incompleteNote}`
+              : `No scope confirmation needed: ${check.reason}.${incompleteNote}`;
           return {
             content: [{ type: "text", text }],
             details: {
@@ -308,7 +341,9 @@ export function digestPlugin(deps: DigestPluginDeps): InlineExtension {
               reason: check.reason,
               outside: check.outside,
               excluded: check.excluded,
-              occurrence: stored ? contractOccurrenceKey(stored) : undefined,
+              contractUsable: Boolean(contract),
+              gapCodes,
+              occurrence: contract ? contractOccurrenceKey(contract) : undefined,
             },
           };
         },

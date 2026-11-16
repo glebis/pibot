@@ -26,6 +26,7 @@
 
 import { digestVerdict, type DigestSubjectSearch, type DigestVerdictView } from "./digest-verdict.js";
 import { localDateParts, toDayString } from "./deadline.js";
+import type { ScheduleRepeat } from "./types.js";
 
 export type DigestAuthorization = "scheduled" | "owner";
 
@@ -42,6 +43,13 @@ export interface DigestContract {
   exclusions?: string[];
   /** epoch ms by which results must land; later evidence is a late reply, not a new search */
   cutoffAt: number;
+  /**
+   * epoch ms when THIS occurrence started (the fired `dueAt`). It names the occurrence
+   * independently of a cutoff offset, so a recurring schedule's later fire cannot reuse
+   * the previous occurrence's identity (bd pibot-sfsv review). Optional on records made
+   * before the field existed; the cutoff day is then the fallback identity.
+   */
+  occurrenceAt?: number;
   /** IANA timezone the cutoff and occurrence identity are interpreted in */
   timeZone: string;
   /** when the scope was authorized */
@@ -55,6 +63,8 @@ export type ContractGapCode =
   | "no-scope"
   | "no-exclusions"
   | "no-cutoff"
+  | "no-recurrence-cutoff-policy"
+  | "invalid-cutoff-policy"
   | "no-timezone"
   | "invalid-timezone"
   | "scope-exclusion-conflict";
@@ -64,9 +74,31 @@ export interface ContractGap {
   detail: string;
 }
 
+/**
+ * The constraints that were actually recorded, even when they do not add up to a usable
+ * contract. Normalization failure must not erase a known prohibition: the owner's exclusions
+ * still forbid work even when the deadline is invalid or the scope conflicts (bd pibot-sfsv
+ * review). Nothing here is invented — an absent field was absent in the input.
+ */
+export interface KnownContractConstraints {
+  workflowId?: string;
+  /** canonicalized recorded scope ([] when none was recorded) */
+  scope: string[];
+  /** absent when exclusions were never declared; never defaulted to [] */
+  exclusions?: string[];
+  /** the fired occurrence start, when the source named one */
+  occurrenceAt?: number;
+  /** the recorded absolute deadline, only when it is a usable epoch ms */
+  cutoffAt?: number;
+  /** the recorded timezone, only when it is a known IANA zone */
+  timeZone?: string;
+}
+
 export interface NormalizedContract {
   /** present only when the identity, scope, cutoff and timezone are usable */
   contract?: DigestContract;
+  /** what the input actually recorded, preserved through a fatal gap */
+  known: KnownContractConstraints;
   /** missing/contradictory constraints; non-empty does not necessarily block a verdict */
   gaps: ContractGap[];
 }
@@ -161,6 +193,10 @@ export function normalizeContract(input: Partial<DigestContract> | undefined): N
     gaps.push({ code: "no-cutoff", detail: "the scheduled cutoff (deadline) is missing or invalid" });
   }
 
+  const occurrenceAt = Number.isSafeInteger(input?.occurrenceAt) && (input?.occurrenceAt as number) > 0
+    ? (input!.occurrenceAt as number)
+    : undefined;
+
   const timeZone = subjectKey(input?.timeZone ?? "");
   const timeZoneUsable = Boolean(timeZone) && validTimeZone(timeZone);
   if (!timeZone) {
@@ -175,8 +211,18 @@ export function normalizeContract(input: Partial<DigestContract> | undefined): N
     gaps.push({ code: "scope-exclusion-conflict", detail: `subject(s) both authorized and excluded: ${conflicts.join(", ")}` });
   }
 
+  // The known constraints survive a fatal gap; only what was actually recorded appears here.
+  const known: KnownContractConstraints = {
+    scope,
+    ...(workflowId ? { workflowId } : {}),
+    ...(exclusions !== undefined ? { exclusions } : {}),
+    ...(occurrenceAt !== undefined ? { occurrenceAt } : {}),
+    ...(cutoffUsable ? { cutoffAt: cutoffAt as number } : {}),
+    ...(timeZoneUsable ? { timeZone } : {}),
+  };
+
   const fatal = !workflowId || !scope.length || !cutoffUsable || !timeZoneUsable || conflicts.length > 0;
-  if (fatal) return { gaps };
+  if (fatal) return { known, gaps };
 
   return {
     contract: {
@@ -184,10 +230,12 @@ export function normalizeContract(input: Partial<DigestContract> | undefined): N
       scope,
       ...(exclusions !== undefined ? { exclusions } : {}),
       cutoffAt: cutoffAt as number,
+      ...(occurrenceAt !== undefined ? { occurrenceAt } : {}),
       timeZone,
       authorizedAt: Number.isSafeInteger(input?.authorizedAt) ? (input!.authorizedAt as number) : 0,
       authorization: input?.authorization === "scheduled" ? "scheduled" : "owner",
     },
+    known,
     gaps,
   };
 }
@@ -199,14 +247,16 @@ export function contractFingerprint(contract: DigestContract): string {
     contract.scope,
     contract.exclusions ?? null,
     contract.cutoffAt,
+    contract.occurrenceAt ?? null,
     contract.timeZone,
     contract.authorization,
   ]);
 }
 
-/** Canonical occurrence identity: workflow + cutoff day in the contract's timezone. */
+/** Canonical occurrence identity: workflow + the occurrence start (or cutoff day) in its timezone. */
 export function contractOccurrenceKey(contract: DigestContract): string {
-  const day = toDayString(localDateParts(contract.cutoffAt, contract.timeZone));
+  const stamp = contract.occurrenceAt ?? contract.cutoffAt;
+  const day = toDayString(localDateParts(stamp, contract.timeZone));
   return `${contract.workflowId}@${day}`;
 }
 
@@ -397,6 +447,32 @@ export interface ScopeCheck {
 }
 
 /**
+ * The recorded scope a scope check may be judged against. A usable `DigestContract` is the
+ * normal input, but a contract that failed normalization still recorded a scope and possibly
+ * exclusions — those prohibitions must not evaporate with the deadline (bd pibot-sfsv review).
+ */
+export interface RecordedScope {
+  scope: string[];
+  exclusions?: string[];
+  authorization?: DigestAuthorization;
+  /**
+   * false when the source contract failed normalization. A known prohibition still blocks,
+   * but an incomplete record never CERTIFIES authorization — it fails closed instead.
+   */
+  complete?: boolean;
+}
+
+function recordedScopeOf(source: DigestContract | KnownContractConstraints | RecordedScope | undefined): RecordedScope | undefined {
+  if (!source) return undefined;
+  return {
+    scope: uniqueSubjects(source.scope),
+    ...(source.exclusions !== undefined ? { exclusions: uniqueSubjects(source.exclusions) } : {}),
+    ...("authorization" in source && source.authorization ? { authorization: source.authorization } : {}),
+    ...("complete" in source && source.complete !== undefined ? { complete: source.complete } : {}),
+  };
+}
+
+/**
  * Whether a scope question still needs the owner.
  *
  * An already-authorized scheduled scope does NOT: re-asking burns a run's deadline
@@ -405,17 +481,19 @@ export interface ScopeCheck {
  * A subject the owner explicitly EXCLUDED is neither authorized nor a new question:
  * it is forbidden for this occurrence, and the caller must stop before searching it
  * (bd pibot-sfsv review). Exclusion wins over every other reading so an excluded
- * subject can never be reported as "already authorized".
+ * subject can never be reported as "already authorized". This holds even when the
+ * contract is otherwise incomplete: a known prohibition outlives a broken deadline.
  *
  * This predicate only covers research scope — it never authorizes an external or
  * irreversible action.
  */
 export function scopeConfirmationRequired(
-  contract: DigestContract | undefined,
+  source: DigestContract | KnownContractConstraints | RecordedScope | undefined,
   requested: string[],
 ): ScopeCheck {
   const subjects = uniqueSubjects(requested);
-  if (!contract) {
+  const record = recordedScopeOf(source);
+  if (!record) {
     return {
       decision: "needs-authority",
       blocked: true,
@@ -425,8 +503,8 @@ export function scopeConfirmationRequired(
       excluded: [],
     };
   }
-  const authorized = new Set(contract.scope);
-  const excludedSet = new Set(contract.exclusions ?? []);
+  const authorized = new Set(record.scope);
+  const excludedSet = new Set(record.exclusions ?? []);
   const excluded = subjects.filter((subject) => excludedSet.has(subject));
   const outside = subjects.filter((subject) => !authorized.has(subject) && !excludedSet.has(subject));
   if (excluded.length) {
@@ -450,11 +528,24 @@ export function scopeConfirmationRequired(
       excluded: [],
     };
   }
+  if (record.complete === false) {
+    // Every requested subject is in the recorded scope, but the contract itself is broken
+    // (invalid deadline/timezone, or a scope/exclusion conflict). That is not proof the scope
+    // was authorized for a run, so the check fails closed instead of certifying it.
+    return {
+      decision: "needs-authority",
+      blocked: true,
+      required: true,
+      reason: "the scheduled contract is incomplete, so the recorded scope cannot be certified for work",
+      outside: [],
+      excluded: [],
+    };
+  }
   return {
     decision: "authorized",
     blocked: false,
     required: false,
-    reason: contract.authorization === "scheduled"
+    reason: record.authorization === "scheduled"
       ? "the scheduled scope already authorizes these subjects; do not re-confirm"
       : "the owner already authorized this scope; do not re-confirm",
     outside: [],
@@ -511,40 +602,132 @@ export interface ScheduleContractSource {
   id: string;
   /** when the occurrence starts; deliberately NOT used as the result cutoff */
   dueAt: number;
+  /** recurrence, when the schedule repeats. A recurring schedule needs an explicit cutoff policy. */
+  repeat?: ScheduleRepeat;
   /** structured scope/exclusions/cutoff/timezone captured when the schedule was created */
   digest?: {
     scope?: string[];
     exclusions?: string[];
+    /** absolute deadline, correct only for the ONE occurrence it was authored against */
     cutoffAt?: number;
+    /** ms after each occurrence's start at which results are due (recurrence-aware policy) */
+    cutoffOffsetMs?: number;
     timeZone?: string;
     authorizedAt?: number;
     authorization?: DigestAuthorization;
   };
 }
 
+function isRecurring(repeat: ScheduleRepeat | undefined): boolean {
+  return Boolean(repeat && (repeat.everyMs || repeat.dailyAt || repeat.weekdays?.length));
+}
+
 /**
- * Derive the immutable contract from a committed schedule row.
+ * Resolve the per-occurrence cutoff policy from recorded metadata.
+ *
+ * A recurring digest records a POLICY — the window length after each occurrence's start —
+ * not one fixed instant. An absolute deadline on a recurring row is never a policy: reusing
+ * it would give every later fire the first occurrence's window, so it is ignored and the
+ * contract fails closed. An absolute deadline on a one-shot row is used directly.
+ */
+function recurrenceCutoffOffset(
+  digest: ScheduleContractSource["digest"],
+): { offset?: number; gap?: ContractGap } {
+  const raw = digest?.cutoffOffsetMs;
+  if (raw === undefined) return {};
+  if (!Number.isSafeInteger(raw) || raw <= 0) {
+    return { gap: { code: "invalid-cutoff-policy", detail: "the recurring digest cutoff offset must be a positive whole number of milliseconds" } };
+  }
+  return { offset: raw };
+}
+
+/**
+ * Derive the immutable contract for ONE fired occurrence from a committed schedule row.
  *
  * Only what the schedule actually records is forwarded: the schedule id is the canonical
- * workflow identity, an explicit `digest.cutoffAt` is the deadline, and an explicit timezone
- * wins over the caller's committed display zone. A missing scope, cutoff, timezone or
- * exclusion list stays missing (reported as a gap), and `dueAt` is never substituted for the
- * cutoff — the fire time is when work starts, not when results were due.
+ * workflow identity, and an explicit timezone wins over the caller's committed display zone.
+ * A missing scope, timezone or exclusion list stays missing (reported as a gap).
+ *
+ * The deadline is occurrence-specific. `dueAt` is never substituted for the cutoff — the fire
+ * time is when work starts, not when results were due — and a single absolute `cutoffAt` is
+ * NEVER reused for a later fire of a recurring schedule (bd pibot-sfsv review: the Nov 16
+ * deadline and occurrence key otherwise survived into the Nov 17 fire). A recurring schedule
+ * therefore needs an explicit offset policy; without one the contract fails closed with a
+ * `no-recurrence-cutoff-policy` gap instead of looking valid with a stale deadline.
+ *
+ * `occurrenceAt` is the start of THIS fire (the scheduler's pre-dispatch snapshot when known),
+ * so adjacent fires of a daily or weekly schedule name distinct occurrences.
  */
 export function contractFromSchedule(
   job: ScheduleContractSource,
-  opts: { timeZone?: string } = {},
+  opts: { timeZone?: string; occurrenceAt?: number } = {},
 ): NormalizedContract {
   const digest = job.digest;
-  return normalizeContract({
+  const recurring = isRecurring(job.repeat);
+  const occurrenceAt = Number.isSafeInteger(opts.occurrenceAt) && (opts.occurrenceAt as number) > 0
+    ? (opts.occurrenceAt as number)
+    : job.dueAt;
+
+  const offsetGaps: ContractGap[] = [];
+  let cutoffAt: number | undefined;
+  if (recurring) {
+    // A recurring schedule may only use a POLICY. Reusing the single absolute deadline it was
+    // authored with would give every later fire the previous occurrence's window (Nov 16 → 17).
+    const policy = recurrenceCutoffOffset(digest);
+    if (policy.gap) {
+      offsetGaps.push(policy.gap);
+    } else if (policy.offset !== undefined) {
+      cutoffAt = occurrenceAt + policy.offset;
+    } else {
+      offsetGaps.push({
+        code: "no-recurrence-cutoff-policy",
+        detail: "this schedule recurs, so a single absolute deadline cannot name each occurrence's window; no cutoff policy is recorded and the recorded absolute deadline is NOT reused",
+      });
+    }
+  } else {
+    cutoffAt = digest?.cutoffAt;
+  }
+
+  const normalized = normalizeContract({
     workflowId: job.id,
     ...(digest?.scope !== undefined ? { scope: digest.scope } : {}),
     ...(digest?.exclusions !== undefined ? { exclusions: digest.exclusions } : {}),
-    cutoffAt: digest?.cutoffAt,
+    cutoffAt,
+    occurrenceAt,
     timeZone: digest?.timeZone ?? opts.timeZone,
     ...(digest?.authorizedAt !== undefined ? { authorizedAt: digest.authorizedAt } : {}),
     authorization: digest?.authorization ?? "scheduled",
   });
+  // The recurrence policy explains the absent cutoff; reporting both would be a duplicate.
+  const explainedCutoff = offsetGaps.some((gap) => gap.code === "no-recurrence-cutoff-policy" || gap.code === "invalid-cutoff-policy");
+  const gaps = explainedCutoff ? normalized.gaps.filter((gap) => gap.code !== "no-cutoff") : normalized.gaps;
+  return { ...normalized, gaps: [...offsetGaps, ...gaps] };
+}
+
+/**
+ * The recorded scope and prohibitions a scope check may judge against.
+ *
+ * A usable contract is the normal source. A contract that failed normalization still recorded
+ * a scope and possibly exclusions, and those known constraints must not evaporate with a broken
+ * deadline or a scope/exclusion conflict (bd pibot-sfsv review). `complete: false` keeps a known
+ * prohibition binding while nothing is falsely reported as already authorized.
+ */
+export interface ScopeRecord {
+  scope: string[];
+  exclusions?: string[];
+  authorization?: DigestAuthorization;
+  complete: boolean;
+}
+
+/** Extract the recorded constraints from a normalization result, contract or not. */
+export function scopeRecordFromNormalized(normalized: NormalizedContract): ScopeRecord | undefined {
+  if (normalized.contract) {
+    const { scope, exclusions, authorization } = normalized.contract;
+    return { scope, ...(exclusions !== undefined ? { exclusions } : {}), authorization, complete: true };
+  }
+  const { scope, exclusions, workflowId } = normalized.known;
+  if (!workflowId && !scope.length && exclusions === undefined) return undefined;
+  return { scope, ...(exclusions !== undefined ? { exclusions } : {}), complete: false };
 }
 
 /**
@@ -552,35 +735,48 @@ export function contractFromSchedule(
  *
  * Returns `undefined` for a schedule without digest metadata, so every existing task and
  * reminder directive stays byte-identical. When metadata exists, the note forwards the
- * occurrence identity and every recorded constraint, and says explicitly that an undeclared
- * exclusion list must not be passed as `[]`. It cannot make a private schedule creator supply
- * the metadata; it only ensures the committed dispatch never silently invents it.
+ * occurrence identity and every recorded constraint. An INCOMPLETE contract still forwards
+ * what was recorded — including known exclusions — together with the explicit gaps, and never
+ * fabricates a missing cutoff, timezone or `exclusions: []` (bd pibot-sfsv review).
  */
 export function scheduledDigestBrief(
   job: ScheduleContractSource,
-  opts: { timeZone?: string } = {},
+  opts: { timeZone?: string; occurrenceAt?: number } = {},
 ): string | undefined {
   if (!job.digest) return undefined;
   const normalized = contractFromSchedule(job, opts);
+  const gapCodes = normalized.gaps.map((gap) => gap.code);
   const lines = [
     "[digest-contract] This scheduled occurrence carries a structured research-digest contract.",
   ];
+  const known = normalized.known;
+  const recorded = {
+    workflowId: known.workflowId ?? subjectKey(job.id),
+    scope: known.scope,
+    ...(known.exclusions !== undefined ? { exclusions: known.exclusions } : {}),
+    ...(known.occurrenceAt !== undefined ? { occurrenceAt: known.occurrenceAt } : {}),
+    ...(known.cutoffAt !== undefined ? { cutoffAt: known.cutoffAt } : {}),
+    ...(known.timeZone !== undefined ? { timeZone: known.timeZone } : {}),
+    authorization: job.digest.authorization ?? "scheduled",
+  };
   if (normalized.contract) {
     lines.push(`[digest-contract] ${JSON.stringify({
       workflowId: normalized.contract.workflowId,
       occurrence: contractOccurrenceKey(normalized.contract),
       scope: normalized.contract.scope,
       ...(normalized.contract.exclusions !== undefined ? { exclusions: normalized.contract.exclusions } : {}),
+      ...(normalized.contract.occurrenceAt !== undefined ? { occurrenceAt: normalized.contract.occurrenceAt } : {}),
       cutoffAt: normalized.contract.cutoffAt,
       timeZone: normalized.contract.timeZone,
       authorization: normalized.contract.authorization,
     })}`);
-    if (normalized.gaps.length) {
-      lines.push(`[digest-contract] incomplete constraints: ${normalized.gaps.map((gap) => gap.code).join(", ")}`);
-    }
   } else {
+    lines.push(`[digest-contract] ${JSON.stringify({ ...recorded, gaps: gapCodes })}`);
     lines.push(`[digest-contract] INCOMPLETE — ${normalized.gaps.map((gap) => gap.detail).join("; ")}`);
   }
-  lines.push("[digest-contract] Pass these fields unchanged to digest_scope_check and digest_verdict; do NOT add scope, and do NOT pass exclusions: [] unless the contract declares an empty list. Call digest_scope_check before asking the owner about scope.");
+  if (gapCodes.length) {
+    lines.push(`[digest-contract] incomplete constraints: ${gapCodes.join(", ")}`);
+  }
+  lines.push("[digest-contract] Pass these fields unchanged to digest_scope_check and digest_verdict; do NOT add scope, do NOT invent a missing value, and do NOT pass exclusions: [] unless the contract declares an empty list. Call digest_scope_check before asking the owner about scope.");
   return lines.join("\n");
 }

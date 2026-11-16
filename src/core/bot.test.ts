@@ -1043,6 +1043,63 @@ describe("PiBot fire delivery", () => {
     expect(arg).not.toContain("[digest-contract]");
   });
 
+  it("derives each recurring fire's deadline from its own occurrence snapshot", async () => {
+    const t = makeBot();
+    await t.transport.say("remember this chat");
+    const nov16Fire = Date.UTC(2026, 10, 16, 6, 0);
+    const nov17Fire = Date.UTC(2026, 10, 17, 6, 0);
+    const offset = 30 * 60_000;
+    const digest = { scope: ["ai-agents"], exclusions: [], cutoffOffsetMs: offset, timeZone: "Europe/Berlin" };
+    const base = {
+      id: "scdigestrec", agentId: "assistant", chat: { transport: "mock", chatId: "42" },
+      title: "daily research digest", kind: "task" as const, wake: "normal" as const,
+      delivery: "agent" as const, status: "pending" as const, createdAt: 0, firedCount: 0,
+      repeat: { dailyAt: "07:00" },
+      digest,
+    };
+    // The scheduler claims the occurrence and advances dueAt before dispatch, so the
+    // second fire arrives with dueAt already pointing at the FOLLOWING occurrence.
+    t.promptSpy.mockClear();
+    await t.bot.deliverFire(
+      { ...base, dueAt: nov16Fire, firing: { claimedAt: nov16Fire, dueAtAtFire: nov16Fire, firedCount: 1, nextDueAt: nov17Fire } },
+      false
+    );
+    await t.bot.deliverFire(
+      { ...base, dueAt: nov17Fire, firing: { claimedAt: nov17Fire, dueAtAtFire: nov17Fire, firedCount: 2, nextDueAt: nov17Fire + 86400e3 } },
+      false
+    );
+    const [first, second] = t.promptSpy.mock.calls.map((call) => call[0] as string);
+    expect(first).toContain('"occurrence":"scdigestrec@2026-11-16"');
+    expect(first).toContain(`"cutoffAt":${nov16Fire + offset}`);
+    expect(second).toContain('"occurrence":"scdigestrec@2026-11-17"');
+    expect(second).toContain(`"cutoffAt":${nov17Fire + offset}`);
+    expect(second).not.toContain(`"cutoffAt":${nov16Fire + offset}`);
+  });
+
+  it("fails closed instead of reusing a stale deadline for a recurring digest with no policy", async () => {
+    const t = makeBot();
+    await t.transport.say("remember this chat");
+    t.promptSpy.mockClear();
+    const stale = Date.UTC(2026, 10, 16, 6, 30);
+    const nov17Fire = Date.UTC(2026, 10, 17, 6, 0);
+    await t.bot.deliverFire(
+      {
+        id: "scdigeststale", agentId: "assistant", chat: { transport: "mock", chatId: "42" },
+        title: "daily research digest", kind: "task", dueAt: nov17Fire, wake: "normal",
+        delivery: "agent", status: "pending", createdAt: 0, firedCount: 0,
+        repeat: { dailyAt: "07:00" },
+        digest: { scope: ["ai-agents"], exclusions: ["ads"], cutoffAt: stale, timeZone: "Europe/Berlin" },
+        firing: { claimedAt: nov17Fire, dueAtAtFire: nov17Fire, firedCount: 1, nextDueAt: nov17Fire + 86400e3 },
+      },
+      false
+    );
+    const arg = t.promptSpy.mock.calls[0][0] as string;
+    expect(arg).toContain("no-recurrence-cutoff-policy");
+    expect(arg).toContain("INCOMPLETE");
+    expect(arg).toContain('"exclusions":["ads"]');
+    expect(arg).not.toContain(`"cutoffAt":${stale}`);
+  });
+
   it("scheduled wake with an empty model output emits a missed-run receipt", async () => {
     const t = makeBot();
     await t.transport.say("remember this chat");

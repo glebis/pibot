@@ -3735,9 +3735,12 @@ export class PiBot implements HeartbeatHost {
             : `[scheduler] It's time for “${job.title}”${job.detail ? ` — ${job.detail}` : ""}. Compose a short, natural message telling the user this is due now${snoozed ? " (it fired during their snooze — acknowledge that lightly)" : ""}.`;
           // A scheduled digest carries its authorized contract as structured schedule metadata.
           // Forward it verbatim (bd pibot-sfsv) so delegation, a timeout and a late reply all name
-          // the SAME occurrence. Jobs without metadata are unchanged, and an omitted exclusion
-          // list is never turned into [] here.
-          const digestBrief = workItem ? scheduledDigestBrief(job, { timeZone: DISPLAY_TIME_ZONE }) : undefined;
+          // the SAME occurrence. The occurrence start is the scheduler's pre-dispatch snapshot:
+          // a recurring job's `dueAt` may already have advanced past the fire we are running.
+          // Jobs without metadata are unchanged, and an omitted exclusion list is never turned
+          // into [] here.
+          const occurrenceAt = job.firing?.dueAtAtFire ?? job.dueAt;
+          const digestBrief = workItem ? scheduledDigestBrief(job, { timeZone: DISPLAY_TIME_ZONE, occurrenceAt }) : undefined;
           await this.promptAgent(t, chatId, job.agentId, digestBrief ? `${directive}\n\n${digestBrief}` : directive);
           await this.scheduledTurnReceipt(t, ck, chatId, job);
           return;

@@ -44,6 +44,64 @@ The `digest` capability gains `digest_scope_check` and now accepts/persists the 
 `digest_verdict` and `digest_late_result`; a late call whose contract fingerprints differently is
 refused (`contract-mismatch`) rather than allowed to re-scope.
 
+## Review follow-up 2 (2026-11-16) — two blockers found at `3f2152e`
+
+### Blocker 1 — a recurring schedule persisted one absolute deadline
+
+`contractFromSchedule` read `digest.cutoffAt` verbatim and `contractOccurrenceKey` derived the
+identity from that cutoff, while the scheduler only advanced `dueAt`. A daily 07:00 schedule with
+a Nov 16 07:30 cutoff therefore handed the Nov 17 fire a Nov 16 deadline, a Nov 16 occurrence key
+and a Nov 16 fingerprint — a stale contract that still looked valid.
+
+Fixed in source:
+
+- `ScheduleDigestMetadata` gains `cutoffOffsetMs` (policy: window length after each occurrence's
+  start) and `Schedule.digest` remains the only source. `contractFromSchedule(job, { occurrenceAt })`
+  derives `cutoffAt = occurrenceAt + offset` for a recurring schedule.
+- An absolute `cutoffAt` on a RECURRING row is **never** reused. With no offset policy the
+  contract fails closed with `no-recurrence-cutoff-policy` and incomplete metadata rather than a
+  stale-but-valid contract. An invalid offset reports `invalid-cutoff-policy`.
+- One-shot schedules keep the absolute `cutoffAt` unchanged; `dueAt` is still never the cutoff.
+- `DigestContract.occurrenceAt` names the fired occurrence and `contractOccurrenceKey` prefers it
+  over the cutoff, so the deadline no longer doubles as the occurrence identity. It is part of
+  `contractFingerprint`, so an adjacent occurrence is a different decision.
+- `bot.deliverFire` passes `occurrenceAt = job.firing?.dueAtAtFire ?? job.dueAt`: the scheduler's
+  pre-dispatch snapshot, because `dueAt` advances when the delivery settles.
+- `schedule_create` converts an absolute `digestCutoffAt` on a recurring schedule into
+  `cutoffOffsetMs` once (from the first occurrence's start) and stores no absolute instant. When no
+  offset can be derived it stores none, so the fire fails closed. `digestCutoffOffsetMs` is a new
+  explicit input.
+
+A late result of the ORIGINAL fire keeps that fire's contract: `digest_late_result` compares
+fingerprints and refuses a contract from the next occurrence (`contract-mismatch`).
+
+### Blocker 2 — an invalid contract discarded known exclusions
+
+`normalizeContract` returned only `gaps` on a fatal conflict / invalid cutoff / unknown timezone,
+so `digest_scope_check` received `undefined` and answered `needs-authority` instead of `excluded`;
+`scheduledDigestBrief`'s incomplete branch dropped raw scope and exclusions.
+
+Fixed in source:
+
+- `NormalizedContract.known: KnownContractConstraints` carries the recorded scope, exclusions,
+  occurrence and only *usable* cutoff/timezone through a fatal gap. Nothing absent is invented.
+- `scopeRecordFromNormalized` + `RecordedScope.complete` feed `scopeConfirmationRequired`, so a
+  known exclusion still yields `excluded` (hard block, no prompt) for invalid deadline, unknown
+  timezone, scope/exclusion conflict, exclusion-only and mixed inputs. An incomplete record never
+  *certifies* authorization: a request fully inside a broken contract's recorded scope returns
+  `needs-authority` (fail closed) instead of `authorized`.
+- `digest_scope_check` now normalizes an inline contract and judges the recorded constraints even
+  when it is unusable, reporting `contractUsable: false` and `gapCodes`. A stored contract is only
+  consulted when no inline contract was supplied.
+- `digest_verdict`'s incomplete branch reports `known` and a `scopeCheck`, so the prohibition is
+  visible in the refusal.
+- `scheduledDigestBrief` forwards the recorded `scope`, `exclusions`, `occurrenceAt` and any usable
+  cutoff/timezone plus explicit gap codes for an incomplete contract. It never emits a fabricated
+  `cutoffAt`, `timeZone` or `exclusions: []`.
+
+The fixed valid-contract exclusion behavior (exclusion-only and mixed requests → `excluded`) and
+the `qualified: 0` late-correction behavior are unchanged and still covered.
+
 ## Review follow-up (2026-11-16)
 
 The earlier `scopeConfirmationRequired` filtered excluded subjects out of the "unauthorized" set,
@@ -128,6 +186,35 @@ Exposed inputs and the exact committed tool sequence:
    concerns; both are needed.
 4. **No live verification.** No deployment, restart, schedule change, queue mutation or real
    digest run was performed. Ticket `pibot-sfsv` must not be closed from local tests.
+
+### New boundaries after review follow-up 2
+
+5. **A recurring private schedule needs `digestCutoffOffsetMs` (or an absolute deadline after its
+   first fire) to have a usable contract.** A schedule row that already stores only an absolute
+   `digestCutoffAt` on a `repeat` will now fail closed with `no-recurrence-cutoff-policy` rather
+   than silently reusing the deadline. That is deliberate, but the caller must be updated before
+   the fire is expected to be complete. No live row was inspected or migrated.
+6. **`digest_scope_check` fail-closed on an incomplete contract certifies nothing.** A request
+   lying entirely inside a broken contract's recorded scope returns `needs-authority`, not
+   `authorized`; a request naming a recorded exclusion returns `excluded`. The caller must not read
+   `needs-authority` on a broken contract as "the owner never authorized this scope".
+7. **`occurrenceAt` must be passed through verbatim.** The fired brief now includes it, and it is
+   part of the fingerprint: dropping it from a late call makes the contract differ and is refused.
+8. **The timeout floor is still separate and still uncommitted.** Blocker 1 covers the deadline
+   *policy*, not the task's 30-minute floor; both are needed for the original incident.
+
+## Checks (review follow-up 2, run in this worktree)
+
+- `npm run typecheck` — exit 0.
+- `npx vitest run --configLoader runner src/core/digest-contract.test.ts
+  src/plugins/digest-plugin.test.ts src/plugins/scheduler-plugin.test.ts src/core/scheduler.test.ts
+  src/core/bot.test.ts` — 5 files, 409 tests passed.
+- `git diff --check` — exit 0.
+- Focused tests only; the supervisor runs the full suite later. No second vitest process was
+  started while this ran.
+
+Earlier receipt (review follow-up 1): the commit hook ran the full suite (164 files, 3365 tests)
+for `14394f9`; 164 files / 3331 tests for `59cde5c`.
 
 ## Checks (review follow-up, run in this worktree)
 

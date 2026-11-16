@@ -23,12 +23,19 @@ export interface ScheduleRepeat {
  * the result cutoff and its timezone survive delegation, a timeout and a late reply. Every
  * field is optional: an omitted `exclusions` list means the constraint was never captured,
  * which is NOT the same as an explicit `[]` and must never be defaulted to one.
+ *
+ * A RECURRING digest must not carry one absolute deadline, because every later fire would
+ * inherit the first occurrence's window. It records a policy instead: `cutoffOffsetMs`, the
+ * window length after each occurrence's start. Without one the fire fails closed rather than
+ * reusing a stale but still valid-looking deadline (bd pibot-sfsv review).
  */
 export interface ScheduleDigestMetadata {
   scope?: string[];
   exclusions?: string[];
-  /** epoch ms by which results must land; omitted means the deadline was never captured */
+  /** epoch ms by which results must land; correct only for the occurrence it was authored against */
   cutoffAt?: number;
+  /** ms after each occurrence's start at which results are due (recurrence-aware policy) */
+  cutoffOffsetMs?: number;
   /** IANA timezone the cutoff and occurrence identity are interpreted in */
   timeZone?: string;
   authorizedAt?: number;
