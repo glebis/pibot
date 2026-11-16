@@ -60,6 +60,15 @@ Rules:
    unless it is critical/deteriorating.
 6. While healthy, an episode older than the window is closed silently. A later
    pressure run opens a new episode and is announced.
+7. **Admission and observation are separate.** When cleanup is on cooldown or already
+   in flight, the guard still probes free space and evaluates it against the episode.
+   A first critical of the episode, a material decline from the last announced level,
+   or the episode's single recovery is pushed; unchanged readings are not. This path
+   never invokes the executor, so it cannot run a second cleanup merely to emit an
+   alert. Coalescing and the durable cooldown are unchanged.
+8. A non-positive reference level is not a baseline: an unchanged zero-free reading
+   (`0 <= 0`) never counts as a fresh decline and therefore cannot re-alert on every
+   check.
 
 The existing 30 min cooldown, safe-preset command, `--empty-trash`, missing-script
 warning and once-per-6 h sustained escalation are unchanged. `now` is injectable so
@@ -88,12 +97,16 @@ reserve yet, so admission behavior is unchanged by default.
 
 ## Durable-write admission: prerequisite and exact gap
 
-A hard pre-write admission gate was **not** wired because the prerequisite does not
-exist yet:
+A hard pre-write admission gate was **not** wired. Reviewing the claimed boundaries
+found no narrow, opt-in admission point where a *job output* size is actually known
+and refusing would not cancel or reorder existing work:
 
-1. **Known size.** `Schedule` (`src/core/types.ts`) has no output-size field, and
-   agent/heartbeat/evolution jobs compose their output from a model at fire time.
-   There is no per-job byte bound to reserve against.
+1. **No known output size.** `Schedule` (`src/core/types.ts`) has no output-size
+   field, and agent/heartbeat/evolution jobs compose their output from a model at fire
+   time. `start_task` (`src/plugins/tasks-plugin.ts`) receives only title,
+   instructions and optional contract fields; it does **not** receive media, so
+   `IncomingMedia.fileSize` (`src/core/types.ts:154`) is not available there. The
+   earlier note that suggested passing it from `start_task` was wrong.
 2. **Refusal semantics.** `writeJsonAtomic` (`src/core/util.ts`) is used by roughly
    thirty state stores. Several writes protect claims or delivery state
    (`Scheduler.saveNow`, `DeliveryLedger.persist`, Telegram outbox). Refusing one
@@ -102,18 +115,25 @@ exist yet:
 3. **Opt-in and observability.** Admission must be default-off, must leave an
    existing task pending rather than cancel it, and must surface the decision.
 
-Exact narrow integration points if the owner opts in later:
+Known sizes that do exist, and why they are not an admission boundary:
 
-- `Scheduler.flush()` (`src/core/scheduler.ts:191`): the serialized payload size is
-  known before `writeJsonAtomic`. A pre-write **advisory** can compare that size plus
-  margin to free space, log/trigger the guard, and still write. It must not skip the
-  write: `saveNow()` protects an occurrence claim (`bd pibot-awhs`), so skipping
-  would make a duplicate fire possible.
-- `start_task` (`src/plugins/tasks-plugin.ts`): when `IncomingMedia.fileSize`
-  (`src/core/types.ts:154`) is known, pass it as `reserveBytes` to
-  `preflight.check`. This only affects the existing delegate-lane refusal path.
-- `writeJsonAtomic` itself: exact bytes are known (`JSON.stringify`), but it is the
-  wrong gate point without a per-store refusal contract.
+- `Scheduler.flush()` (`src/core/scheduler.ts:191`) serializes the exact payload
+  before `writeJsonAtomic`, but the write must always happen: `saveNow()` persists an
+  occurrence claim (`bd pibot-awhs`) and skipping it makes a duplicate fire possible.
+  It could only be an *advisory* observation, which is not admission and has no
+  consumer requesting it today.
+- The Telegram download path (`src/transports/telegram.ts`) knows `declaredSize`
+  before writing, but it is already bounded to 20 MiB, lives in the transport (no
+  preflight dependency) and refusing there would drop a user's incoming media.
+- `writeJsonAtomic` itself knows exact bytes (`JSON.stringify`) but is the wrong gate
+  point without a per-store refusal contract.
+
+Exact prerequisite for a future opt-in gate: a per-store contract that states, for
+each durable write, whether refusal may defer (leaving the task/queue entry intact
+and surfaced to the owner) or must always write. Only then can a caller pass the
+serialized `reserveBytes` it actually knows to `ResourcePreflight.check`. Until that
+exists, `reserveBytes` stays an opt-in parameter with no production caller, and this
+document does not claim a wired admission path.
 
 ## Bounded measurement proposal (read-only)
 
@@ -134,13 +154,24 @@ from synthetic fixtures and tiny temp files.
 
 ## Read-only verification plan
 
-Synthetic (already run, no real disk fill):
+Synthetic (run in this worktree, no real disk fill). Focused tests only; the full
+suite belongs to the supervisor so two full runs never compete for a low-space host:
 
 ```bash
-npm test -- --configLoader runner src/core/disk-guard.test.ts src/core/preflight.test.ts
+npx vitest run src/core/disk-guard.test.ts src/core/preflight.test.ts --configLoader runner
 npm run typecheck
 git diff --check
 ```
+
+The disk-guard tests cover, with a mocked executor and probe only:
+
+- critical deterioration during the cleanup cooldown (no second run, one notice);
+- critical deterioration while a cleanup is in flight (coalesced, one notice, no
+  repeat when the run finishes);
+- an unchanged critical level staying silent, including the zero-free `0 <= 0` case;
+- the cooldown critical notice surviving a restart without repeating;
+- one recovery notice during cooldown, then silence;
+- the existing normal pressure/recovery, failure and sustained-escalation paths.
 
 On-host, read-only, after owner approval:
 
@@ -158,5 +189,5 @@ owner's decision.
 - Episode windows and thresholds are defaults, not measured against the 15 Nov
   incident timeline.
 - All tests use simulated free-space values and tiny temp files; no test fills a disk.
-- Durable-write admission is documented, not implemented. Consumers were not
-  attributed.
+- Durable-write admission is documented, not implemented; there is no narrow opt-in
+  admission boundary with a known job-output size. Consumers were not attributed.
