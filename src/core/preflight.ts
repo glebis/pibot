@@ -40,6 +40,20 @@ export interface PreflightInput {
   needsSearch?: boolean;
   /** report the current acquire state instead of acquiring */
   dryRun?: boolean;
+  /** bytes the caller knows it will write/produce; added to the disk floor */
+  reserveBytes?: number;
+  /** safety margin on top of the reserve. Default 10 %, capped at 256 MiB. */
+  reserveMarginBytes?: number;
+}
+
+/** Bounded readiness evidence for one admission probe, never a consumer list. */
+export interface PreflightDiskMeasurement {
+  freeBytes: number | null;
+  minFreeBytes: number;
+  reserveBytes: number;
+  marginBytes: number;
+  requiredBytes: number;
+  headroomBytes: number | null;
 }
 
 export interface PreflightResult {
@@ -47,6 +61,13 @@ export interface PreflightResult {
   issues: string[];
   /** lane → slots still available, at report time */
   free: Record<string, number>;
+  /** disk reserve evidence when the caller declared a known write size */
+  disk?: PreflightDiskMeasurement;
+}
+
+export interface ResourcePreflightDeps {
+  /** injectable free-space probe (tests). */
+  freeBytes?: (mount: string) => number | null;
 }
 
 const DEFAULT_CAPS: Required<Pick<ResourceCaps, "download" | "transcribe" | "render" | "delegate" | "minFreeBytes">> = {
@@ -56,6 +77,9 @@ const DEFAULT_CAPS: Required<Pick<ResourceCaps, "download" | "transcribe" | "ren
   delegate: 2,
   minFreeBytes: 1024 * 1024 * 1024,
 };
+
+const RESERVE_MARGIN_RATIO = 0.1;
+const RESERVE_MARGIN_MAX = 256 * 1024 * 1024;
 
 export function loadResourceCaps(dataDir: string): ResourceCaps {
   return readJson<ResourceCaps>(path.join(dataDir, RESOURCE_CAPS_FILE), {}) ?? {};
@@ -98,9 +122,11 @@ class LaneCaps {
 export class ResourcePreflight {
   private caps = new LaneCaps();
   private dataDir: string;
+  private probeFree: (mount: string) => number | null;
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, deps: ResourcePreflightDeps = {}) {
     this.dataDir = dataDir;
+    this.probeFree = deps.freeBytes ?? freeBytes;
   }
 
   /** Check + optionally acquire a lane slot. Never starts work itself. */
@@ -108,9 +134,33 @@ export class ResourcePreflight {
     const caps = { ...DEFAULT_CAPS, ...loadResourceCaps(this.dataDir) };
     const issues: string[] = [];
 
-    const free = freeBytes(this.dataDir) ?? freeBytes("/");
-    if (free != null && free < caps.minFreeBytes) {
-      issues.push(`disk headroom low: ${(free / 1e9).toFixed(2)} GB free, need >= ${(caps.minFreeBytes / 1e9).toFixed(2)} GB`);
+    const free = this.probeFree(this.dataDir) ?? this.probeFree("/");
+    const reserveBytes = Math.max(0, Math.floor(input.reserveBytes ?? 0));
+    const marginBytes = Math.max(
+      0,
+      Math.floor(
+        input.reserveMarginBytes
+          ?? (reserveBytes > 0 ? Math.min(RESERVE_MARGIN_MAX, Math.ceil(reserveBytes * RESERVE_MARGIN_RATIO)) : 0),
+      ),
+    );
+    const requiredBytes = caps.minFreeBytes + reserveBytes + marginBytes;
+    const disk: PreflightDiskMeasurement = {
+      freeBytes: free,
+      minFreeBytes: caps.minFreeBytes,
+      reserveBytes,
+      marginBytes,
+      requiredBytes,
+      headroomBytes: free == null ? null : free - requiredBytes,
+    };
+    if (free != null && free < requiredBytes) {
+      if (reserveBytes > 0) {
+        issues.push(
+          `disk reserve short: ${(free / 1e9).toFixed(2)} GB free, need >= ${(requiredBytes / 1e9).toFixed(2)} GB ` +
+            `(${(caps.minFreeBytes / 1e9).toFixed(2)} GB floor + ${(reserveBytes / 1e9).toFixed(2)} GB reserve + ${(marginBytes / 1e9).toFixed(2)} GB margin)`,
+        );
+      } else {
+        issues.push(`disk headroom low: ${(free / 1e9).toFixed(2)} GB free, need >= ${(caps.minFreeBytes / 1e9).toFixed(2)} GB`);
+      }
     }
 
     for (const name of input.requiredCredentials ?? []) {
@@ -133,7 +183,7 @@ export class ResourcePreflight {
       }
     }
 
-    return { ok: issues.length === 0, issues, free: freeMap };
+    return { ok: issues.length === 0, issues, free: freeMap, disk };
   }
 
   release(lane: PreflightLane): void {
