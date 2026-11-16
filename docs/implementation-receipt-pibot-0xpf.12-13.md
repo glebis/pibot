@@ -6,7 +6,7 @@ Base: `main` at `60bbd79`
 Original implementation commit: `5c64dc6`
 Original receipt commit: `b9dd1a7`
 First review-fix commit: `ae92fd3`
-Second review-fix commit: see the commit that adds this receipt update
+Second review-fix commit: `e8b7e9a`
 Findings: `pibot-0xpf.12` (P1), `pibot-0xpf.13` (P2), under `pibot-0xpf`
 
 ## What existed already
@@ -204,9 +204,9 @@ git diff --check
 # exit 0
 ```
 
-The pre-commit hook runs the repository's full suite; if another full vitest run is
-active it is allowed to finish rather than being killed. Activation and live
-verification remain NOT performed.
+The pre-commit hook ran the repository's full suite for `e8b7e9a`: 164 files passed,
+3324 tests passed, plus its private-id and typecheck stages. No concurrent full run was
+active, so none was killed. Activation and live verification remain NOT performed.
 
 Targeted fixtures cover: existing daily-note preservation; concurrent in-process
 writers; stale concurrent writer refusal; duplicate insertion; oversized/incomplete
