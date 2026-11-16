@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { errorMessage } from "./util.js";
-import { freeBytes, installDiskGuard, isEnospc, type DiskGuardOptions, type ExecuteResult } from "./disk-guard.js";
+import { freeBytes, installDiskGuard, isEnospc, type DiskGuardOptions, type ExecuteFn, type ExecuteResult } from "./disk-guard.js";
 
 function enospcErr(message = "write ENOSPC"): Error {
   return Object.assign(new Error(message), { code: "ENOSPC" });
@@ -45,10 +45,10 @@ afterEach(() => {
  * data dir. Pass `withScript: true` to also lay down a fake scripts/clean.py so
  * the guard's default skillDir resolution is bypassed.
  */
-function makeHarness(over: Partial<DiskGuardOptions> & { executeResult?: ExecuteResult; withScript?: boolean } = {}): Harness {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "disk-guard-test-"));
+function makeHarness(over: Partial<DiskGuardOptions> & { executeResult?: ExecuteResult; execute?: ExecuteFn; withScript?: boolean } = {}): Harness {
+  const dataDir = over.dataDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "disk-guard-test-"));
   cleanupDirs.push(dataDir);
-  const skillDir = path.join(dataDir, "skill");
+  const skillDir = over.skillDir ?? path.join(dataDir, "skill");
   if (over.withScript) {
     fs.mkdirSync(path.join(skillDir, "scripts"), { recursive: true });
     fs.writeFileSync(path.join(skillDir, "scripts", "clean.py"), "# fake");
@@ -56,8 +56,9 @@ function makeHarness(over: Partial<DiskGuardOptions> & { executeResult?: Execute
   const calls: Harness["calls"] = [];
   const notifies: string[] = [];
   const exits: number[] = [];
-  const execute: DiskGuardOptions["execute"] = async (cmd, args) => {
+  const execute: ExecuteFn = async (cmd, args, timeoutMs) => {
     calls.push({ cmd, args });
+    if (over.execute) return over.execute(cmd, args, timeoutMs);
     return over.executeResult ?? { code: 0, stdout: scriptResult(), stderr: "" };
   };
   const guard = installDiskGuard({
@@ -159,13 +160,13 @@ describe("DiskGuard response", () => {
     await h.guard.respondToDiskPressure("low-water");
     await h.guard.respondToDiskPressure("low-water");
     expect(h.calls).toHaveLength(3);
-    // the first runs report a normal cleanup; the third recognises the pattern
-    expect(h.notifies).toHaveLength(3);
-    expect(h.notifies[2]).toContain("recurring, not a one-off");
-    expect(h.notifies[2]).toContain("3 cleanup runs");
+    // the first run opens the episode; the third recognises the pattern
+    expect(h.notifies).toHaveLength(2);
+    expect(h.notifies[1]).toContain("recurring, not a one-off");
+    expect(h.notifies[1]).toContain("3 cleanup runs");
     // a fourth run inside the same window stays silent — one escalation per window
     await h.guard.respondToDiskPressure("low-water");
-    expect(h.notifies).toHaveLength(3);
+    expect(h.notifies).toHaveLength(2);
     h.guard.dispose();
   });
 
@@ -173,11 +174,11 @@ describe("DiskGuard response", () => {
     const h = makeHarness({ withScript: true, cooldownMs: 0, statfsFree: () => 300 * 1024 * 1024 });
     for (let i = 0; i < 3; i++) await h.guard.respondToDiskPressure("low-water");
     expect(h.notifies.at(-1)).toContain("recurring, not a one-off");
-    // the disk is healthy again: that is news, not noise, so it is still delivered
+    // the watcher now sees a healthy disk: that is news, not noise, so it is still delivered
     const healthy = makeHarness({ dataDir: h.dataDir, skillDir: path.join(h.dataDir, "skill"), withScript: true, cooldownMs: 0 });
-    await healthy.guard.respondToDiskPressure("low-water");
+    healthy.guard.checkLowWater();
     expect(healthy.notifies).toHaveLength(1);
-    expect(healthy.notifies[0]).toContain("ran the disk-cleanup safe preset");
+    expect(healthy.notifies[0]).toContain("Disk recovered");
     healthy.guard.dispose();
     h.guard.dispose();
   });
@@ -239,6 +240,306 @@ describe("DiskGuard response", () => {
     g.onUncaught(enospcErr());
     await vi.waitFor(() => expect(h.calls).toHaveLength(1), { timeout: 2000 });
     expect(h.exits).toEqual([]);
+    h.guard.dispose();
+  });
+});
+
+describe("pressure episodes", () => {
+  const GIB = 1024 ** 3;
+  const MIB = 1024 ** 2;
+
+  it("suppresses unchanged pressure notices inside one episode", async () => {
+    const h = makeHarness({ withScript: true, cooldownMs: 0, statfsFree: () => 1.5 * GIB });
+    await h.guard.respondToDiskPressure("low-water");
+    await h.guard.respondToDiskPressure("low-water");
+    expect(h.calls).toHaveLength(2);
+    expect(h.notifies).toHaveLength(1);
+    expect(h.notifies[0]).toContain("Disk pressure");
+    const state = JSON.parse(fs.readFileSync(path.join(h.dataDir, "disk-guard.json"), "utf8"));
+    expect(state.episode.startedAt).toBeTruthy();
+    expect(state.episode.lowestFreeBytes).toBe(1.5 * GIB);
+    h.guard.dispose();
+  });
+
+  it("reports critical deterioration once, then suppresses the unchanged level", async () => {
+    let free = 1.5 * GIB;
+    const h = makeHarness({ withScript: true, cooldownMs: 0, statfsFree: () => free });
+    await h.guard.respondToDiskPressure("low-water");
+    expect(h.notifies).toHaveLength(1);
+
+    free = 300 * MIB;
+    await h.guard.respondToDiskPressure("low-water");
+    expect(h.notifies).toHaveLength(2);
+    expect(h.notifies[1]).toContain("critical");
+    expect(h.notifies[1]).toContain("Still low on space");
+
+    await h.guard.respondToDiskPressure("low-water");
+    expect(h.notifies).toHaveLength(3);
+    // the third run is the sustained escalation, not another critical notice
+    expect(h.notifies[2]).toContain("recurring, not a one-off");
+
+    await h.guard.respondToDiskPressure("low-water");
+    expect(h.notifies).toHaveLength(3);
+    h.guard.dispose();
+  });
+
+  it("treats recovery then refill inside the decision window as one episode", async () => {
+    let t = Date.parse("2026-11-16T00:00:00.000Z");
+    let free = 1.5 * GIB;
+    const h = makeHarness({ withScript: true, cooldownMs: 0, statfsFree: () => free, now: () => t });
+    await h.guard.respondToDiskPressure("low-water");
+    expect(h.notifies).toHaveLength(1);
+
+    free = 500 * GIB;
+    h.guard.checkLowWater();
+    expect(h.notifies).toHaveLength(2);
+    expect(h.notifies[1]).toContain("Disk recovered");
+
+    // refill inside the window is the same episode: no new incident notice
+    free = 1.5 * GIB;
+    t += 60_000;
+    await h.guard.respondToDiskPressure("low-water");
+    expect(h.notifies).toHaveLength(2);
+
+    // past the window it is a new episode and is announced again
+    t += 7 * 3600e3;
+    await h.guard.respondToDiskPressure("low-water");
+    expect(h.notifies).toHaveLength(3);
+    expect(h.notifies[2]).toContain("Disk pressure");
+    h.guard.dispose();
+  });
+
+  it("persists the episode across a guard restart", async () => {
+    const h = makeHarness({ withScript: true, cooldownMs: 0, statfsFree: () => 1.5 * GIB });
+    await h.guard.respondToDiskPressure("low-water");
+    expect(h.notifies).toHaveLength(1);
+
+    const second = makeHarness({
+      dataDir: h.dataDir,
+      skillDir: path.join(h.dataDir, "skill"),
+      withScript: true,
+      cooldownMs: 0,
+      statfsFree: () => 1.5 * GIB,
+    });
+    await second.guard.respondToDiskPressure("low-water");
+    expect(second.calls).toHaveLength(1);
+    expect(second.notifies).toHaveLength(0);
+    second.guard.dispose();
+    h.guard.dispose();
+  });
+
+  it("closes the episode after the window while healthy, then reports new pressure", async () => {
+    let t = Date.parse("2026-11-16T00:00:00.000Z");
+    let free = 1.5 * GIB;
+    const h = makeHarness({ withScript: true, cooldownMs: 0, statfsFree: () => free, now: () => t });
+    await h.guard.respondToDiskPressure("low-water");
+    free = 500 * GIB;
+    h.guard.checkLowWater();
+    expect(h.notifies).toHaveLength(2);
+
+    t += 7 * 3600e3;
+    h.guard.checkLowWater(); // healthy observation closes the stale episode
+    const state = JSON.parse(fs.readFileSync(path.join(h.dataDir, "disk-guard.json"), "utf8"));
+    expect(state.episode).toBeUndefined();
+
+    free = 1.5 * GIB;
+    await h.guard.respondToDiskPressure("low-water");
+    expect(h.notifies).toHaveLength(3);
+    h.guard.dispose();
+  });
+
+  it("persists bounded before/after byte probes on each run", async () => {
+    let probes = 0;
+    const h = makeHarness({
+      withScript: true,
+      cooldownMs: 0,
+      statfsFree: () => (probes++ === 0 ? 1.5 * GIB : 2.5 * GIB),
+    });
+    await h.guard.respondToDiskPressure("low-water");
+    const state = JSON.parse(fs.readFileSync(path.join(h.dataDir, "disk-guard.json"), "utf8"));
+    expect(state.runs[0].freeBeforeBytes).toBe(1.5 * GIB);
+    expect(state.runs[0].freeAfterBytes).toBe(2.5 * GIB);
+    expect(state.runs[0]).not.toHaveProperty("consumers");
+    h.guard.dispose();
+  });
+
+  it("never suppresses a failed cleanup notice", async () => {
+    const h = makeHarness({
+      withScript: true,
+      cooldownMs: 0,
+      executeResult: { code: 2, stdout: "", stderr: "boom" },
+    });
+    await h.guard.respondToDiskPressure("low-water");
+    await h.guard.respondToDiskPressure("low-water");
+    expect(h.notifies).toHaveLength(2);
+    expect(h.notifies.every((text) => text.includes("cleanup failed"))).toBe(true);
+    h.guard.dispose();
+  });
+
+  it("reports critical deterioration during the cleanup cooldown without another run", async () => {
+    let free = 1 * GIB;
+    const h = makeHarness({ withScript: true, statfsFree: () => free }); // default 30 min cooldown
+    await h.guard.respondToDiskPressure("low-water");
+    expect(h.calls).toHaveLength(1);
+    expect(h.notifies).toHaveLength(1);
+    expect(h.notifies[0]).not.toContain("critical");
+
+    free = 100 * MIB;
+    const outcome = await h.guard.respondToDiskPressure("error-hook");
+    expect(outcome).toEqual({ ran: false, skipped: "cooldown" });
+    expect(h.calls).toHaveLength(1); // never runs extra cleanup just to emit an alert
+    expect(h.notifies).toHaveLength(2);
+    expect(h.notifies[1]).toContain("Disk pressure (critical)");
+    expect(h.notifies[1]).toContain("observation");
+    expect(h.notifies[1]).not.toContain("ran the disk-cleanup safe preset");
+
+    // an unchanged critical level during the same cooldown is silent
+    await h.guard.respondToDiskPressure("error-hook");
+    expect(h.notifies).toHaveLength(2);
+    h.guard.dispose();
+  });
+
+  it("keeps a failed notification from rejecting or repeating an observation", async () => {
+    let free = 1 * GIB;
+    const h = makeHarness({ withScript: true, statfsFree: () => free });
+    await h.guard.respondToDiskPressure("low-water");
+    expect(h.notifies).toHaveLength(1);
+
+    h.guard.setNotify(() => { throw new Error("push failed"); });
+    free = 100 * MIB;
+    await expect(h.guard.respondToDiskPressure("error-hook")).resolves.toEqual({ ran: false, skipped: "cooldown" });
+    const state = JSON.parse(fs.readFileSync(path.join(h.dataDir, "disk-guard.json"), "utf8"));
+    expect(state.episode.lastNoticeKind).toBe("critical");
+
+    // the level is recorded, so the next unchanged observation does not retry the failed push
+    await expect(h.guard.respondToDiskPressure("error-hook")).resolves.toEqual({ ran: false, skipped: "cooldown" });
+    expect(h.calls).toHaveLength(1);
+    h.guard.dispose();
+  });
+
+  it("reports a material pressure decline during cooldown exactly once", async () => {
+    let free = 1.8 * GIB;
+    const h = makeHarness({ withScript: true, statfsFree: () => free });
+    await h.guard.respondToDiskPressure("low-water");
+    expect(h.notifies).toHaveLength(1);
+
+    free = 1.0 * GIB; // still above critical, but >25 % below the announced 1.8 GiB
+    await h.guard.respondToDiskPressure("error-hook");
+    expect(h.notifies).toHaveLength(2);
+    expect(h.notifies[1]).toContain("Disk pressure");
+    expect(h.notifies[1]).not.toContain("critical");
+    expect(h.notifies[1]).toContain("observation");
+    expect(h.calls).toHaveLength(1);
+
+    await h.guard.respondToDiskPressure("error-hook");
+    expect(h.notifies).toHaveLength(2);
+    h.guard.dispose();
+  });
+
+  it("evaluates critical deterioration while a cleanup is in flight", async () => {
+    let free = 1.5 * GIB;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const h = makeHarness({
+      withScript: true,
+      cooldownMs: 0,
+      statfsFree: () => free,
+      execute: async () => {
+        await gate;
+        return { code: 0, stdout: scriptResult(), stderr: "" };
+      },
+    });
+
+    const pending = h.guard.respondToDiskPressure("low-water");
+    await vi.waitFor(() => expect(h.calls).toHaveLength(1), { timeout: 2000 });
+    expect(h.notifies).toHaveLength(0); // the run has not completed yet
+
+    free = 100 * MIB;
+    const observed = await h.guard.respondToDiskPressure("error-hook");
+    expect(observed).toEqual({ ran: false, skipped: "in-flight" });
+    expect(h.calls).toHaveLength(1); // coalesced — no second execution
+    expect(h.notifies).toHaveLength(1);
+    expect(h.notifies[0]).toContain("Disk pressure (critical)");
+    expect(h.notifies[0]).toContain("already running");
+
+    release();
+    const outcome = await pending;
+    expect(outcome).toMatchObject({ ran: true });
+    expect(h.notifies).toHaveLength(1); // completing the run does not repeat the critical
+    h.guard.dispose();
+  });
+
+  it("keeps a cooldown critical notice durable across a restart without repeating it", async () => {
+    const t = Date.parse("2026-11-16T00:00:00.000Z");
+    const first = makeHarness({ withScript: true, statfsFree: () => 1.5 * GIB, now: () => t });
+    await first.guard.respondToDiskPressure("low-water");
+    expect(first.notifies).toHaveLength(1);
+    first.guard.dispose();
+
+    const second = makeHarness({
+      dataDir: first.dataDir,
+      skillDir: path.join(first.dataDir, "skill"),
+      withScript: true,
+      statfsFree: () => 100 * MIB,
+      now: () => t + 60_000,
+    });
+    const o2 = await second.guard.respondToDiskPressure("error-hook");
+    expect(o2).toEqual({ ran: false, skipped: "cooldown" });
+    expect(second.calls).toHaveLength(0);
+    expect(second.notifies).toHaveLength(1);
+    expect(second.notifies[0]).toContain("critical");
+    second.guard.dispose();
+
+    const third = makeHarness({
+      dataDir: first.dataDir,
+      skillDir: path.join(first.dataDir, "skill"),
+      withScript: true,
+      statfsFree: () => 100 * MIB,
+      now: () => t + 120_000,
+    });
+    const o3 = await third.guard.respondToDiskPressure("error-hook");
+    expect(o3).toEqual({ ran: false, skipped: "cooldown" });
+    expect(third.notifies).toHaveLength(0);
+    third.guard.dispose();
+  });
+
+  it("reports one recovery during cooldown and no repeat", async () => {
+    let free = 1.5 * GIB;
+    const h = makeHarness({ withScript: true, statfsFree: () => free });
+    await h.guard.respondToDiskPressure("low-water");
+    expect(h.notifies).toHaveLength(1);
+
+    free = 500 * GIB;
+    await h.guard.respondToDiskPressure("error-hook");
+    expect(h.notifies).toHaveLength(2);
+    expect(h.notifies[1]).toContain("Disk recovered");
+    expect(h.calls).toHaveLength(1);
+
+    await h.guard.respondToDiskPressure("error-hook");
+    expect(h.notifies).toHaveLength(2);
+    h.guard.dispose();
+  });
+
+  it("does not re-alert an unchanged zero-free level", async () => {
+    const h = makeHarness({ withScript: true, cooldownMs: 0, statfsFree: () => 0 });
+    for (let i = 0; i < 4; i++) await h.guard.respondToDiskPressure("low-water");
+    expect(h.notifies.filter((text) => text.includes("Disk pressure (critical)"))).toHaveLength(1);
+    expect(h.notifies.filter((text) => text.includes("recurring, not a one-off"))).toHaveLength(1);
+    h.guard.dispose();
+  });
+
+  it("suppresses an unchanged zero-free observation during cooldown", async () => {
+    let t = Date.parse("2026-11-16T00:00:00.000Z");
+    const h = makeHarness({ withScript: true, statfsFree: () => 0, now: () => t });
+    await h.guard.respondToDiskPressure("low-water");
+    expect(h.notifies).toHaveLength(1);
+
+    t += 60_000;
+    await h.guard.respondToDiskPressure("error-hook");
+    t += 60_000;
+    await h.guard.respondToDiskPressure("error-hook");
+    expect(h.notifies).toHaveLength(1);
+    expect(h.calls).toHaveLength(1);
     h.guard.dispose();
   });
 });

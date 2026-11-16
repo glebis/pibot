@@ -32,6 +32,11 @@ import * as path from "node:path";
  * Durable state (data/disk-guard.json) enforces a cooldown (default 30 min), so a
  * full disk can never turn into a cleanup loop and a restart cannot bypass it.
  * Non-ENOSPC uncaught errors keep the previous behavior: log + exit(1).
+ *
+ * Pressure episodes: repeated low-water inside a decision window (default 6 h) is
+ * one episode, not a new incident. A temporary recovery followed by a refill stays
+ * inside the same episode; unchanged observations are logged but not pushed, while
+ * critical deterioration and one recovery per episode are still reported.
  */
 
 // ─── detection ──────────────────────────────────────────────────────────────
@@ -95,6 +100,10 @@ export interface DiskGuardOptions {
   cooldownMs?: number;
   /** low-water threshold in bytes. Default 2 GiB. */
   minFreeBytes?: number;
+  /** free bytes below which pressure is critical. Default min(512 MiB, minFreeBytes / 2). */
+  criticalFreeBytes?: number;
+  /** decision window for treating recovery + refill as one episode. Default 6 h. */
+  episodeWindowMs?: number;
   /** low-water poll interval. Default 10 min. */
   watchIntervalMs?: number;
   /** periodic low-water check. Default true. */
@@ -106,6 +115,8 @@ export interface DiskGuardOptions {
   execute?: ExecuteFn;
   /** injectable free-space probe (tests). */
   statfsFree?: () => number | null;
+  /** injectable clock (tests). Default Date.now. */
+  now?: () => number;
   /** injectable exit for non-ENOSPC fatal errors (tests). Default process.exit. */
   exit?: (code: number) => void;
 }
@@ -117,7 +128,29 @@ export interface GuardRun {
   freedHuman?: string;
   diskBeforeGb?: number;
   diskAfterGb?: number;
+  /** free bytes probed immediately before the cleanup run. */
+  freeBeforeBytes?: number;
+  /** free bytes probed immediately after the cleanup run. */
+  freeAfterBytes?: number;
   error?: string;
+}
+
+export type DiskSeverity = "healthy" | "pressure" | "critical";
+
+/**
+ * One pressure episode, kept open across a temporary recovery for the decision
+ * window. Fixed-size on purpose: the recovery notice reports counters, never a
+ * consumer or path list.
+ */
+export interface EpisodeState {
+  startedAt: string;
+  lowestFreeBytes: number | null;
+  worstSeverity: "pressure" | "critical";
+  lastNoticeAt?: string;
+  lastNoticeKind?: "pressure" | "critical" | "recovery" | "escalation";
+  lastNoticeFreeBytes?: number | null;
+  recoveredAt?: string;
+  recoveryNotified?: boolean;
 }
 
 interface GuardState {
@@ -125,6 +158,8 @@ interface GuardState {
   /** Last sustained-pressure escalation, so the window is honoured across restarts. */
   lastEscalationAt?: string;
   runs: GuardRun[];
+  /** Current pressure episode; absent when no pressure has been seen. */
+  episode?: EpisodeState;
 }
 
 export type ResponseOutcome =
@@ -154,13 +189,18 @@ const RUN_RETENTION = 50;
  */
 const SUSTAINED_WINDOW_MS = 6 * 3600e3;
 const SUSTAINED_MIN_RUNS = 3;
+/** Same span as the sustained window: one recovery + refill is one episode. */
+const DEFAULT_EPISODE_WINDOW = SUSTAINED_WINDOW_MS;
+const DEFAULT_CRITICAL_FREE = 512 * 1024 * 1024; // 512 MiB
+/** A 25 % drop below the last announced level is deterioration, not an unchanged run. */
+const DETERIORATION_RATIO = 0.75;
 const DEFAULT_WATCH = 10 * 60_000;
 const RUN_TIMEOUT_MS = 15 * 60_000; // clean.py caps each target at 300s
 
 // ─── guard ──────────────────────────────────────────────────────────────────
 
 export class DiskGuard {
-  readonly opts: Required<Pick<DiskGuardOptions, "dataDir" | "emptyTrash" | "cooldownMs" | "minFreeBytes" | "watchIntervalMs" | "watch">> & DiskGuardOptions;
+  readonly opts: Required<Pick<DiskGuardOptions, "dataDir" | "emptyTrash" | "cooldownMs" | "minFreeBytes" | "criticalFreeBytes" | "episodeWindowMs" | "watchIntervalMs" | "watch">> & DiskGuardOptions;
   private state: GuardState;
   private inFlight: Promise<ResponseOutcome> | null = null;
   private missingScriptNotified = false;
@@ -169,13 +209,16 @@ export class DiskGuard {
   private onRejection: (reason: unknown) => void;
 
   constructor(opts: DiskGuardOptions) {
+    const minFreeBytes = opts.minFreeBytes ?? DEFAULT_MIN_FREE;
     this.opts = {
       emptyTrash: true,
       cooldownMs: DEFAULT_COOLDOWN,
-      minFreeBytes: DEFAULT_MIN_FREE,
       watchIntervalMs: DEFAULT_WATCH,
       watch: true,
       ...opts,
+      minFreeBytes,
+      criticalFreeBytes: opts.criticalFreeBytes ?? Math.min(DEFAULT_CRITICAL_FREE, Math.floor(minFreeBytes / 2)),
+      episodeWindowMs: opts.episodeWindowMs ?? DEFAULT_EPISODE_WINDOW,
     };
     this.state = this.loadState();
     this.onUncaught = (err: Error) => {
@@ -202,6 +245,14 @@ export class DiskGuard {
     return this.opts.log ?? (() => {});
   }
 
+  private get nowMs(): number {
+    return this.opts.now?.() ?? Date.now();
+  }
+
+  private probeFree(): number | null {
+    return this.opts.statfsFree?.() ?? freeBytes();
+  }
+
   private get statePath(): string {
     return path.join(this.opts.dataDir, "disk-guard.json");
   }
@@ -222,7 +273,12 @@ export class DiskGuard {
     try {
       const raw = JSON.parse(fs.readFileSync(this.statePath, "utf8")) as GuardState;
       if (raw && Array.isArray(raw.runs)) {
-        return { lastRunAt: raw.lastRunAt, lastEscalationAt: raw.lastEscalationAt, runs: raw.runs.slice(0, RUN_RETENTION) };
+        return {
+          lastRunAt: raw.lastRunAt,
+          lastEscalationAt: raw.lastEscalationAt,
+          runs: raw.runs.slice(0, RUN_RETENTION),
+          ...(raw.episode && typeof raw.episode === "object" ? { episode: raw.episode } : {}),
+        };
       }
     } catch {
       /* fresh state */
@@ -250,12 +306,24 @@ export class DiskGuard {
     void this.respondToDiskPressure(reason).catch((e) => this.log("[disk-guard] response failed:", e));
   }
 
-  /** Run the safe cleanup if the cooldown allows it. Concurrent triggers coalesce. */
+  /**
+   * Run the safe cleanup if the cooldown allows it. Concurrent triggers coalesce.
+   *
+   * Admission (may cleanup run?) and observation (what does the disk look like now?)
+   * are separate: a cooldown or an in-flight run still evaluates the current level, so
+   * a critical or material decline is never hidden just because no second cleanup is
+   * allowed. Observation never starts cleanup and only emits what is new.
+   */
   async respondToDiskPressure(reason: string): Promise<ResponseOutcome> {
-    if (this.inFlight) return { ran: false, skipped: "in-flight" };
+    const now = this.nowMs;
+    if (this.inFlight) {
+      await this.observeWithoutCleanup(reason, "in-flight", now);
+      return { ran: false, skipped: "in-flight" };
+    }
     const last = this.state.lastRunAt ? Date.parse(this.state.lastRunAt) : NaN;
-    if (Number.isFinite(last) && Date.now() - last < this.opts.cooldownMs) {
+    if (Number.isFinite(last) && now - last < this.opts.cooldownMs) {
       this.log(`[disk-guard] cleanup skipped — cooldown active (last run ${this.state.lastRunAt})`);
+      await this.observeWithoutCleanup(reason, "cooldown", now);
       return { ran: false, skipped: "cooldown" };
     }
 
@@ -279,6 +347,7 @@ export class DiskGuard {
     const args = [this.scriptPath, "--preset", "safe", "--go", "--no-quit", "--json"];
     if (this.opts.emptyTrash) args.push("--empty-trash");
 
+    const freeBefore = this.probeFree();
     this.log(`[disk-guard] ENOSPC response (${reason}): running safe disk cleanup…`);
     const r = await (this.opts.execute ?? defaultExecute)("python3", args, RUN_TIMEOUT_MS);
     let outcome: ResponseOutcome;
@@ -304,33 +373,218 @@ export class DiskGuard {
       );
     }
 
-    const free = this.opts.statfsFree?.() ?? freeBytes();
+    const freeAfter = this.probeFree();
+    const at = this.nowMs;
+    const now = Number.isFinite(at) ? at : Date.now();
     const run: GuardRun = {
-      at: new Date().toISOString(),
+      at: new Date(now).toISOString(),
       reason,
       ok: outcome.ran,
       ...(outcome.ran ? { freedHuman: outcome.freedHuman, diskBeforeGb: outcome.diskBeforeGb, diskAfterGb: outcome.diskAfterGb } : { error: outcome.error }),
+      ...(freeBefore !== null ? { freeBeforeBytes: freeBefore } : {}),
+      ...(freeAfter !== null ? { freeAfterBytes: freeAfter } : {}),
     };
     this.state = {
+      ...this.state,
       lastRunAt: run.at,
-      lastEscalationAt: this.state.lastEscalationAt,
       runs: [run, ...this.state.runs].slice(0, RUN_RETENTION),
     };
-    this.saveState();
-    const escalation = this.sustainedEscalation(Date.parse(run.at));
+
+    const free = freeAfter ?? freeBefore;
+    const episode = this.advanceEpisode(free, now, outcome);
+    const escalation = this.sustainedEscalation(now);
     if (escalation) {
+      this.markEpisodeNotice("escalation", free, now);
       this.log(`[disk-guard] sustained pressure: ${escalation.runs} runs in ${Math.round(escalation.windowMs / 60_000)} min`);
       await this.push(escalation.text);
+      this.saveState();
       return outcome;
     }
-    const stillLow = free !== null && free < this.opts.minFreeBytes;
-    if (stillLow && this.escalationWindowOpen(Date.parse(run.at))) {
-      // the owner was already told this keeps recurring; another "still low" push is noise
-      this.log(`[disk-guard] cleanup ran (${outcome.ran ? `freed ${outcome.freedHuman}` : "no run"}); escalation already reported within the window`);
+    if (episode.notify) {
+      this.saveState();
+      await this.push(resultMessage(reason, outcome, free, this.opts.minFreeBytes, this.scriptPath, episode.kind === "critical"));
       return outcome;
     }
-    await this.push(resultMessage(reason, outcome, free, this.opts.minFreeBytes, this.scriptPath));
+    this.saveState();
+    this.log(
+      `[disk-guard] cleanup ran (${outcome.ran ? `freed ${outcome.freedHuman}` : "no run"}); unchanged inside the ` +
+        `${Math.round(this.opts.episodeWindowMs / 60_000)}-min episode window — notice suppressed`,
+    );
     return outcome;
+  }
+
+  /**
+   * Evaluate the current level when cleanup is not admitted (cooldown or in-flight).
+   * This is observation only: no executor call, no scheduler/queue side effect.
+   *
+   * It emits at most one of the genuinely new events for an active episode — the
+   * first critical of the episode, a material decline from the last announced level,
+   * or the episode's single recovery. Unchanged readings stay silent, including an
+   * unchanged zero-free level: `materialDrop` treats a non-positive reference as "no
+   * baseline", so `0 <= 0` can never re-alert every cooldown.
+   */
+  private async observeWithoutCleanup(
+    reason: string,
+    skipped: "cooldown" | "in-flight",
+    now: number,
+  ): Promise<void> {
+    const freeNow = this.probeFree();
+    if (freeNow === null) return; // no reading, no observation
+
+    // The cooldown path can still report the episode's one recovery; an in-flight
+    // run is mid-flight, so only deterioration is evaluated there.
+    if (freeNow >= this.opts.minFreeBytes) {
+      if (skipped === "cooldown" && this.state.episode) this.observeHealthy(freeNow, now);
+      return;
+    }
+
+    const ep = this.state.episode;
+    const started = ep ? Date.parse(ep.startedAt) : NaN;
+    if (!ep || !Number.isFinite(started) || now - started > this.opts.episodeWindowMs) {
+      // Ordinary pressure waits for the next admitted cleanup, which opens and
+      // announces the episode. A critical reading is news even without a baseline.
+      if (this.severityOf(freeNow) !== "critical") return;
+      const at = new Date(now).toISOString();
+      this.state.episode = {
+        startedAt: at,
+        lowestFreeBytes: freeNow,
+        worstSeverity: "critical",
+        lastNoticeAt: at,
+        lastNoticeKind: "critical",
+        lastNoticeFreeBytes: freeNow,
+      };
+      this.saveState();
+      this.log(`[disk-guard] critical observation while ${skipped} — ${humanBytes(freeNow)} free`);
+      await this.push(observedPressureMessage(reason, "critical", freeNow, this.opts.minFreeBytes, this.scriptPath, skipped));
+      return;
+    }
+
+    // Reference is taken before the low-water update: a recovery notice is high, so a
+    // refill must be compared with the episode low rather than the recovery level.
+    const reference = ep.lastNoticeKind === "recovery" || ep.lastNoticeFreeBytes == null
+      ? ep.lowestFreeBytes
+      : ep.lastNoticeFreeBytes;
+    if (ep.lowestFreeBytes === null || freeNow < ep.lowestFreeBytes) ep.lowestFreeBytes = freeNow;
+
+    const severity = this.severityOf(freeNow);
+    const criticalEscalation = severity === "critical" && ep.worstSeverity !== "critical";
+    if (!criticalEscalation && !isMaterialDrop(freeNow, reference)) return;
+
+    const kind: "pressure" | "critical" = severity === "critical" ? "critical" : "pressure";
+    if (severity === "critical") ep.worstSeverity = "critical";
+    ep.lastNoticeAt = new Date(now).toISOString();
+    ep.lastNoticeKind = kind;
+    ep.lastNoticeFreeBytes = freeNow;
+    this.saveState();
+    this.log(`[disk-guard] ${kind} observation while ${skipped} — ${humanBytes(freeNow)} free`);
+    await this.push(observedPressureMessage(reason, kind, freeNow, this.opts.minFreeBytes, this.scriptPath, skipped));
+  }
+
+  /**
+   * Open, continue, or suppress one pressure episode. A cleanup run is at least
+   * `pressure` even when the probe reads healthy: the trigger itself proves pressure
+   * (ENOSPC can look healthy once kernel reservations are released). `notify` is true
+   * only for the first notice of an episode, a critical deterioration, or a failed run.
+   */
+  private advanceEpisode(
+    freeNow: number | null,
+    now: number,
+    outcome: ResponseOutcome,
+  ): { notify: boolean; kind: "pressure" | "critical" | "failure" } {
+    const severity = this.severityOf(freeNow);
+    const effective: "pressure" | "critical" = severity === "critical" ? "critical" : "pressure";
+    let ep = this.state.episode;
+    const started = ep ? Date.parse(ep.startedAt) : NaN;
+    const expired = !ep || !Number.isFinite(started) || now - started > this.opts.episodeWindowMs;
+
+    if (!ep || expired) {
+      ep = {
+        startedAt: new Date(now).toISOString(),
+        lowestFreeBytes: freeNow,
+        worstSeverity: effective,
+        lastNoticeAt: new Date(now).toISOString(),
+        lastNoticeKind: effective,
+        lastNoticeFreeBytes: freeNow,
+      };
+      this.state.episode = ep;
+      return { notify: true, kind: outcome.ran ? effective : "failure" };
+    }
+
+    // Compare against the last announced pressure level. A recovery notice is high,
+    // so a refill must not look like a 99 % drop against it.
+    const reference = ep.lastNoticeKind === "recovery" || ep.lastNoticeFreeBytes == null
+      ? ep.lowestFreeBytes
+      : ep.lastNoticeFreeBytes;
+    if (freeNow !== null) {
+      ep.lowestFreeBytes = ep.lowestFreeBytes === null ? freeNow : Math.min(ep.lowestFreeBytes, freeNow);
+    }
+
+    if (!outcome.ran) {
+      ep.lastNoticeAt = new Date(now).toISOString();
+      ep.lastNoticeKind = effective;
+      ep.lastNoticeFreeBytes = freeNow;
+      return { notify: true, kind: "failure" };
+    }
+
+    const criticalEscalation = effective === "critical" && ep.worstSeverity !== "critical";
+    const materialDrop = isMaterialDrop(freeNow, reference);
+    if (criticalEscalation || materialDrop) {
+      ep.worstSeverity = effective === "critical" ? "critical" : ep.worstSeverity;
+      ep.lastNoticeAt = new Date(now).toISOString();
+      ep.lastNoticeKind = effective;
+      ep.lastNoticeFreeBytes = freeNow;
+      return { notify: true, kind: effective };
+    }
+
+    return { notify: false, kind: effective };
+  }
+
+  private severityOf(free: number | null): DiskSeverity {
+    if (free === null) return "pressure";
+    if (free >= this.opts.minFreeBytes) return "healthy";
+    if (free < this.opts.criticalFreeBytes) return "critical";
+    return "pressure";
+  }
+
+  private markEpisodeNotice(
+    kind: NonNullable<EpisodeState["lastNoticeKind"]>,
+    freeNow: number | null,
+    now: number,
+  ): void {
+    const ep = this.state.episode;
+    if (!ep) return;
+    ep.lastNoticeAt = new Date(now).toISOString();
+    ep.lastNoticeKind = kind;
+    if (freeNow !== null) ep.lastNoticeFreeBytes = freeNow;
+  }
+
+  /** Healthy watcher observation: one recovery notice per episode, then close after the window. */
+  private observeHealthy(freeNow: number, now: number): void {
+    const ep = this.state.episode;
+    if (!ep) return;
+    const started = Date.parse(ep.startedAt);
+    if (!Number.isFinite(started) || now - started > this.opts.episodeWindowMs) {
+      delete this.state.episode;
+      this.saveState();
+      this.log("[disk-guard] pressure episode closed after the decision window");
+      return;
+    }
+    if (ep.recoveryNotified) return;
+
+    ep.recoveredAt = new Date(now).toISOString();
+    ep.recoveryNotified = true;
+    ep.lastNoticeAt = ep.recoveredAt;
+    ep.lastNoticeKind = "recovery";
+    ep.lastNoticeFreeBytes = freeNow;
+    this.saveState();
+    this.log(`[disk-guard] recovered: ${humanBytes(freeNow)} free (episode low ${ep.lowestFreeBytes !== null ? humanBytes(ep.lowestFreeBytes) : "unknown"})`);
+    void this.push(recoveryMessage(ep, freeNow, this.episodeRunCount(ep), this.opts.episodeWindowMs));
+  }
+
+  private episodeRunCount(ep: EpisodeState): number {
+    const started = Date.parse(ep.startedAt);
+    if (!Number.isFinite(started)) return 1;
+    return Math.max(1, this.state.runs.filter((r) => Date.parse(r.at) >= started).length);
   }
 
   /**
@@ -375,13 +629,6 @@ export class DiskGuard {
     };
   }
 
-  /** True while a sustained-pressure escalation is still current. */
-  private escalationWindowOpen(now: number): boolean {
-    if (!Number.isFinite(now) || !this.state.lastEscalationAt) return false;
-    const last = Date.parse(this.state.lastEscalationAt);
-    return Number.isFinite(last) && now - last < SUSTAINED_WINDOW_MS;
-  }
-
   private async push(text: string): Promise<void> {
     try {
       await this.opts.notify?.(text);
@@ -392,8 +639,12 @@ export class DiskGuard {
 
   /** Low-water check: run the same auto-cleanup when free space is below threshold. */
   checkLowWater(): void {
-    const free = this.opts.statfsFree?.() ?? freeBytes();
-    if (free === null || free >= this.opts.minFreeBytes) return;
+    const free = this.probeFree();
+    if (free === null) return;
+    if (free >= this.opts.minFreeBytes) {
+      this.observeHealthy(free, this.nowMs);
+      return;
+    }
     this.log(`[disk-guard] low water: ${humanBytes(free)} free (threshold ${humanBytes(this.opts.minFreeBytes)})`);
     this.checkNow("low-water");
   }
@@ -421,12 +672,23 @@ export class DiskGuard {
   }
 }
 
+/**
+ * A ≥25 % drop from the last announced level. A non-positive reference means there
+ * is no usable baseline (notably a zero-free reading), so `0 <= 0` must never count
+ * as a fresh decline and re-alert on every observation.
+ */
+function isMaterialDrop(freeNow: number | null, reference: number | null): boolean {
+  if (freeNow === null || reference === null || reference <= 0) return false;
+  return freeNow <= reference * DETERIORATION_RATIO;
+}
+
 function resultMessage(
   reason: string,
   outcome: ResponseOutcome,
   freeNow: number | null,
   minFreeBytes: number,
   scriptPath: string,
+  critical = false,
 ): string {
   if (!outcome.ran) {
     const why = outcome.skipped === "cooldown"
@@ -441,13 +703,47 @@ function resultMessage(
     : freeNow !== null
       ? ` · ${humanBytes(freeNow)} free now`
       : "";
-  let text = `💾 Disk pressure (${reason}) — ran the disk-cleanup safe preset. Freed ${outcome.freedHuman}${disk}. Details in daemon.log.`;
+  const label = critical ? "💾 Disk pressure (critical)" : "💾 Disk pressure";
+  let text = `${label} (${reason}) — ran the disk-cleanup safe preset. Freed ${outcome.freedHuman}${disk}. Details in daemon.log.`;
   const stillLow = freeNow !== null && freeNow < minFreeBytes
     || (outcome.diskAfterGb !== undefined && outcome.diskAfterGb * 1e9 < minFreeBytes);
   if (stillLow) {
     text += `\n⚠︎ Still low on space. Medium targets (ML models, project node_modules) need a human call:\npython3 ${scriptPath} --preset full --allow-medium --go --empty-trash`;
   }
   return text;
+}
+
+/**
+ * One bounded line for a level observed while cleanup is not admitted. It must never
+ * claim a cleanup ran: the executor was deliberately not invoked.
+ */
+function observedPressureMessage(
+  reason: string,
+  kind: "pressure" | "critical",
+  freeNow: number,
+  minFreeBytes: number,
+  scriptPath: string,
+  skipped: "cooldown" | "in-flight",
+): string {
+  const label = kind === "critical" ? "💾 Disk pressure (critical)" : "💾 Disk pressure";
+  const why = skipped === "in-flight" ? "cleanup is already running" : "cleanup is on cooldown";
+  let text = `${label} (${reason}) — ${humanBytes(freeNow)} free now; ${why}, so this is an observation, not another cleanup run.`;
+  if (freeNow < minFreeBytes) {
+    text += `\n⚠︎ Still low on space. Medium targets (ML models, project node_modules) need a human call:\npython3 ${scriptPath} --preset full --allow-medium --go --empty-trash`;
+  }
+  return text;
+}
+
+/** One bounded recovery line: current free, episode low, run count, window. */
+function recoveryMessage(ep: EpisodeState, freeNow: number, runs: number, windowMs: number): string {
+  const low = ep.lowestFreeBytes !== null ? `, lowest ${humanBytes(ep.lowestFreeBytes)}` : "";
+  const recoveredAt = ep.recoveredAt ? Date.parse(ep.recoveredAt) : NaN;
+  const startedAt = Date.parse(ep.startedAt);
+  const spanMin = Number.isFinite(recoveredAt) && Number.isFinite(startedAt)
+    ? Math.max(1, Math.round((recoveredAt - startedAt) / 60_000))
+    : null;
+  return `💾 Disk recovered — ${humanBytes(freeNow)} free now${low}; ${runs} cleanup run${runs === 1 ? "" : "s"}${spanMin !== null ? ` over ${spanMin} min` : ""}. ` +
+    `This stays one pressure episode: no repeat notices unless space deteriorates critically within the ${Math.round(windowMs / 60_000)}-min decision window.`;
 }
 
 // ─── default executor ───────────────────────────────────────────────────────
