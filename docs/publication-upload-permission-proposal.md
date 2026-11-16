@@ -29,6 +29,27 @@ understood to live in private live agent instructions that are outside this repo
 This brief does not edit them, so end-to-end enforcement inside the agent's live
 reasoning remains an **integration boundary**, not a completed change.
 
+## Missing external adapter contract (blocker)
+
+No in-repo code dispatches a native-video publication, so there is no genuine source
+boundary to wire the preflight into. Before this slice can be called integrated, an
+owner-approved adapter must exist at the live boundary and do exactly this:
+
+1. Build the `PublicationIntent` from the owner-approved caption and the exact local
+   media file; never paraphrase or substitute either.
+2. Call `publicationPreflight` with `browserUploadCapability` from the agent's **real**
+   allowlist and the current approval record.
+3. Refuse to promise, schedule, stage or dispatch unless `report.ok === true`; surface
+   `report.blocker` verbatim otherwise. Do not treat `downloaded`/`delivered_to_chat` as
+   submission, and do not treat a timed-out approval as staged work.
+4. Route the actual upload through `dispatchPublication` (or an equivalent `ok` gate),
+   with the canonical argument shape validated by `validateUploadPermissionRequest`.
+5. After dispatch, report `submitted` only with the canonical post id/URL/account/content;
+   repeated reads of one cache are not independent confirmation.
+
+Until that adapter is reviewed and activated, this repository contains an inspectable
+contract and fixtures only. Neither activation nor live verification was performed.
+
 ## What was implemented here
 
 `src/core/publication-preflight.ts` is a pure, bounded contract:
@@ -42,8 +63,11 @@ reasoning remains an **integration boundary**, not a completed change.
   `implemented`/`staged` adapter, and a later timed-out approval does not erase work
   that was already reported. `unknowns` records what the evidence cannot establish.
 - `dispatchPublication(report, dispatch)` refuses to call the publication callback
-  unless the report is `ok` (an alias of `dispatchable`), so a missing capability blocks
-  **before** dispatch.
+  unless the report is `ok` (an alias of `dispatchable`). It is an **optional helper,
+  not an enforced boundary**: there is no in-repo publication dispatch to route through
+  it, so nothing in this repository guarantees that a live agent calls it first. It is
+  offered for the external adapter below, which must use it (or an equivalent `ok`
+  gate).
 - Delivery is tracked separately: `downloaded | delivered_to_chat | submitted |
   confirmed_published`. A downloaded file or a chat delivery is never promoted to
   submission or publication. A claimed submission with no upload capability is clamped
@@ -64,17 +88,21 @@ If native-video upload is later approved, the smallest reviewable contract is:
 | --- | --- |
 | Agent | `social` only |
 | Browser endpoint | existing fixed `--cdp 9240` only |
-| Media roots | resolved `knower/media` and `social/media` only |
+| Media roots | resolved `knower/media` and `social/media` only, supplied by HOST config |
 | Media types | regular `.mp4`, `.mov`, `.m4v`, `.webm` files |
-| Path checks | `realpath` must stay under a permitted root; symlinks rejected |
-| Arguments | no alternate host/port/URL/CDP flags; no shell chaining |
+| Path checks | absolute, `realpath` must stay under a permitted root; symlinks rejected |
+| Argument shape | exactly `--cdp 9240 upload <selector> <media>`, five elements after the binary |
+| Arguments | no duplicate/unknown flags, no equals-form endpoint, no extra operands, no shell chaining |
 | New privileges | none — no desktop control, login, profile, network or filesystem broadening |
 | Tools | none installed (no Peekaboo or equivalent) |
 
-`validateUploadPermissionRequest` encodes exactly these rejections and is covered by
-deterministic fixtures. It is a review artifact: adding the `upload` subcommand to
-`AB_SUBCOMMANDS` or to the allowlist would be a separate, owner-approved change and is
-**not** done here.
+`validateUploadPermissionRequest(request, trustedRoots)` encodes exactly these
+rejections and is covered by deterministic fixtures. Trusted roots are a separate host
+argument, never read from the request, so a model cannot declare its own authority. The
+upload operand must resolve to the same realpath as `mediaPath`; a valid `mediaPath`
+does not legitimise a different operand. It is a review artifact: adding the `upload`
+subcommand to `AB_SUBCOMMANDS` or to the allowlist would be a separate, owner-approved
+change and is **not** done here.
 
 ## Lifecycle truth table used by the report
 

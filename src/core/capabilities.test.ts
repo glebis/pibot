@@ -97,6 +97,18 @@ describe("capability registry", () => {
     }
   });
 
+  it("keeps the vault write-authorization contract alongside the append/replacement mechanics", () => {
+    const definition = CAPABILITY_REGISTRY.find((item) => item.id === "vault-file");
+    const prompt = definition?.prompt ?? "";
+    expect(prompt).toContain("Read freely; write only with owner intent or when following an established vault convention");
+    expect(prompt).toContain("match the existing note format exactly");
+    expect(prompt).toContain("vault_log_append");
+    expect(prompt).toContain("vault_stat");
+    expect(prompt).toContain("replacement requires replace:true plus the expectedSha256");
+    expect(prompt).toContain("A matching hash only proves the file has not changed since you read it; it is not authorization to write");
+    expect(prompt).toContain("truncated vault_read has no hash");
+  });
+
   it("keeps speech opt-in and exposes separate generate and send tools only when Telegram speech is available", () => {
     const definition = CAPABILITY_REGISTRY.find((item) => item.id === "speech");
     expect(definition).toMatchObject({ defaultEnabled: false, tools: ["speech_generate", "speech_send"] });

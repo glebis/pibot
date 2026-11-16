@@ -1,11 +1,12 @@
 # Verification receipt — vault-write safety and publication preflight
 
-Date: 2026-11-16 (review follow-up; original implementation 2026-11-15)
+Date: 2026-11-16 (second review follow-up; original implementation 2026-11-15)
 Branch: `handoff/pibot-tqrl-vault-write-and-publishing-preflight`
 Base: `main` at `60bbd79`
 Original implementation commit: `5c64dc6`
 Original receipt commit: `b9dd1a7`
-Review-fix commit: `ae92fd3`
+First review-fix commit: `ae92fd3`
+Second review-fix commit: see the commit that adds this receipt update
 Findings: `pibot-0xpf.12` (P1), `pibot-0xpf.13` (P2), under `pibot-0xpf`
 
 ## What existed already
@@ -84,11 +85,14 @@ window. This is documented in the tool description and code comment.
 - Downloaded or chat-delivered media never satisfy submission/publication. A claimed
   submission without upload capability is clamped to the best verifiable local stage.
 - `dispatchPublication` refuses to call the publish callback unless the report is
-  `ok` (alias of `dispatchable`).
-- `validateUploadPermissionRequest` encodes the narrow proposal: fixed endpoint
-  `9240`, `social` agent only, `knower/media`/`social/media` roots, approved regular
-  video types, realpath containment, symlink rejection, and no alternate
-  host/port/URL/CDP flags or shell chaining.
+  `ok` (alias of `dispatchable`). It is an **optional helper, not an enforced
+  boundary**: no in-repo code dispatches a native-video publication, so nothing in this
+  repository guarantees a live agent calls it. See the missing external adapter contract
+  in `docs/publication-upload-permission-proposal.md`.
+- `validateUploadPermissionRequest(request, trustedRoots)` encodes the narrow proposal:
+  fixed endpoint `9240`, `social` agent only, host-supplied `knower/media`/`social/media`
+  roots, approved regular video types, realpath containment, symlink rejection, and one
+  canonical argv shape (see below).
 
 `src/plugins/exec-plugin.ts`:
 
@@ -102,16 +106,51 @@ window. This is documented in the tool description and code comment.
 corrected lifecycle truth table, and a read-only live-verification plan. No permission
 was granted and no upload was added.
 
+## Second review follow-up (2026-11-16)
+
+Three audit findings were verified against the code and fixed:
+
+1. **Upload validator hardening (P2).** The previous validator was a blacklist over a
+   free-form `argv` tail: `--cdp=9222` and duplicate conflicting `--cdp` flags passed,
+   and a valid `mediaPath` could sit next to an `upload /etc/passwd` operand. It now
+   accepts exactly one canonical shape after the binary,
+   `--cdp 9240 upload <selector> <media>`, with fixed arity. Every other token,
+   duplicate or unknown flag, equals-form endpoint, extra operand, URL scheme and shell
+   syntax is refused. The single operand is validated as an absolute regular non-symlink
+   file under a trusted root with an approved extension **and** must resolve to the same
+   realpath as `mediaPath`, so a valid media path cannot legitimise a different file.
+   `trustedRoots` moved out of the request into a required host argument; a request that
+   carries its own `roots` gains no authority. Fixtures exercise actual argv cases
+   (equals-form, duplicate flags, `/etc/passwd`, operand mismatch, extra/missing
+   operands, symlink root) and no permission was granted or command executed.
+2. **Vault authorization contract restored (P2).** The `vault-file` capability prompt
+   had dropped the owner-intent/established-convention restriction when the append and
+   replacement mechanics were added. It now keeps both: "Read freely; write only with
+   owner intent or when following an established vault convention (e.g. Sources/ and
+   Daily notes — match the existing note format exactly)", plus descriptions for
+   `vault_stat`, `vault_log_append` and the explicit-replacement path. It states
+   explicitly that a matching hash proves only that the file did not change; it is not
+   authorization to write. A capability-contract test locks the wording in. The earlier
+   three vault fixes and their tests are unchanged.
+3. **Publication integration claim corrected (P2).** No genuine in-repo native-video
+   dispatch boundary exists (the lab-publication sync is a different, read-only
+   curriculum feed). `dispatchPublication` is therefore documented as an optional helper,
+   not an enforced boundary, in both the receipt and the proposal. The proposal now
+   carries the exact missing external adapter contract the live boundary must implement.
+   No private live skill or manifest was edited; integration remains an explicit blocker.
+
 ## Integration boundaries
 
 - A is wired into the real `vault-file` capability. This is a deliberate behavioral
   change: an agent that previously overwrote an existing note by calling `vault_write`
   must now call `vault_log_append` (routine addition) or pass `replace:true` with the
   current hash (intentional replacement).
-- B inspects the real exec allowlist, but the publication workflow itself is understood
-  to live in private live agent instructions outside this repository. Those were not
-  edited. End-to-end enforcement inside live reasoning is therefore **not complete**;
-  the adapter and proposal are inspectable but activation remains an owner decision.
+- B inspects the real exec allowlist, but there is **no in-repo native-video dispatch
+  boundary** to gate; the workflow lives in private live agent instructions outside this
+  repository. Those were not edited. End-to-end enforcement inside live reasoning is
+  therefore **not complete**; the contract and proposal are inspectable, the required
+  external adapter is specified in the proposal, and activation remains an owner
+  decision. `dispatchPublication` is not claimed to be enforced.
 - No file was written outside this worktree. No vault, runtime, session, settings,
   browser profile, credential, media, ledger or external service was touched.
 
@@ -151,6 +190,24 @@ suite for `ae92fd3`; all passed. The original audit's `3304 passed / 5 ENOSPC` i
 environmental evidence, not a green complete run; the current standalone run above is
 green.
 
+Second review-follow-up checks (2026-11-16):
+
+```bash
+npx vitest run src/core/publication-preflight.test.ts src/core/capabilities.test.ts \
+  src/plugins/vault-plugin.test.ts src/plugins/exec-plugin.test.ts --configLoader runner
+# 4 files passed, 113 tests passed
+
+npm run typecheck
+# exit 0
+
+git diff --check
+# exit 0
+```
+
+The pre-commit hook runs the repository's full suite; if another full vitest run is
+active it is allowed to finish rather than being killed. Activation and live
+verification remain NOT performed.
+
 Targeted fixtures cover: existing daily-note preservation; concurrent in-process
 writers; stale concurrent writer refusal; duplicate insertion; oversized/incomplete
 read refusal; merged-size refusal with the 88-byte note + 30-byte entry case; exact-cap
@@ -161,9 +218,11 @@ creation; explicit intentional replacement; path/symlink confinement negatives; 
 upload capability blocking before dispatch; staged work retained when the route is
 inactive; downloaded/chat-delivered media not satisfying publication; timed-out
 approval before work as `not_started`; a later timeout after work retaining the work;
-no-historical-evidence reporting; and the proposal contract rejecting alternate
-endpoints/escapes/shell chaining. All fixtures use temporary directories; none touch
-the actual vault.
+no-historical-evidence reporting; the proposal contract rejecting alternate
+endpoints/escapes/shell chaining; and the hardened argv contract (equals-form endpoint,
+duplicate/unknown flags, extra/missing operands, wrong verb, `/etc/passwd` operand,
+operand/media realpath mismatch, symlink root, request-supplied root gaining no
+authority). All fixtures use temporary directories; none touch the actual vault.
 
 ## Implementation vs activation vs live verification
 

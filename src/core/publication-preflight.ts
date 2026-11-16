@@ -287,6 +287,9 @@ export const UPLOAD_PERMISSION_PROPOSAL = {
   agentId: "social",
   mediaRootLabels: ["knower/media", "social/media"],
   mediaExtensions: [".mp4", ".mov", ".m4v", ".webm"],
+  uploadVerb: "upload",
+  /** exact argv arity after the binary: --cdp <endpoint> upload <selector> <media> */
+  uploadArgc: 5,
 } as const;
 
 export interface MediaRoot {
@@ -299,23 +302,78 @@ export interface MediaRoot {
 export interface UploadPermissionRequest {
   endpoint: string;
   agentId: string;
+  /** exact local media file intended for the upload */
   mediaPath: string;
-  roots: MediaRoot[];
-  /** proposed extra arguments after the pinned --cdp prefix, for endpoint/shape review */
-  argv?: string[];
+  /**
+   * The complete argument vector after the binary. Exactly the canonical upload
+   * shape: ["--cdp", "9240", "upload", <selector>, <media path>]. There is no
+   * free-form flag tail; one operand is bound to the validated media file.
+   */
+  argv: string[];
 }
 
-const SHELL_CHAINING = /[;`|]|\$\(|&&/;
-const ALTERNATE_ENDPOINT_FLAG = /^--(?:host|port|endpoint|url|remote-debugging-port|browser-url|cdp-url)/i;
-const URL_SCHEME = /^(?:https?|wss?|file):\/\//i;
+const SHELL_CHAINING = /[;`|]|\$\(|&&|\|\||>|</;
+const URL_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
+const UPLOAD_SELECTOR_RE = /^(?!-)[A-Za-z0-9#._:@*+~()[\]="' -]{1,300}$/;
+
+type PermittedRoot = { label: string; real: string };
 
 /**
- * Validate a proposed upload request against the narrow contract. Returns every
- * rejection, so an operator can review the exact limits. It never executes anything
- * and never mutates the filesystem.
+ * Validate one file operand as a regular, non-symlink file whose canonical path stays
+ * under a host-supplied root, with an approved media extension. Returns the realpath so
+ * the caller can bind an argv operand to the same file. Never executes anything.
+ */
+function validateMediaFile(
+  value: unknown,
+  permittedRoots: PermittedRoot[],
+  extensions: readonly string[],
+  addError: (message: string) => void,
+  subject: string,
+): string | undefined {
+  if (typeof value !== "string" || value.length === 0 || value.includes("\0")) {
+    addError(`${subject} is invalid`);
+    return undefined;
+  }
+  if (!path.isAbsolute(value)) {
+    addError(`${subject} must be an absolute path`);
+    return undefined;
+  }
+  try {
+    const stat = fs.lstatSync(value);
+    if (stat.isSymbolicLink()) {
+      addError(`${subject} must not be a symlink`);
+      return undefined;
+    }
+    if (!stat.isFile()) {
+      addError(`${subject} must be a regular file`);
+      return undefined;
+    }
+    const real = fs.realpathSync(value);
+    if (!permittedRoots.some((root) => real === root.real || real.startsWith(root.real + path.sep))) {
+      addError(`${subject} escapes the permitted media roots`);
+      return undefined;
+    }
+    const extension = path.extname(real).toLowerCase();
+    if (!extensions.includes(extension)) {
+      addError(`${subject} type "${extension || "(none)"}" is not approved`);
+      return undefined;
+    }
+    return real;
+  } catch {
+    addError(`${subject} does not exist`);
+    return undefined;
+  }
+}
+
+/**
+ * Validate a proposed upload request against the narrow contract. `trustedRoots` is
+ * HOST configuration: it must never be taken from model output, otherwise a model could
+ * declare `/` a permitted root. Returns every rejection so an operator can review the
+ * exact limits. It never executes anything and never mutates the filesystem.
  */
 export function validateUploadPermissionRequest(
   request: UploadPermissionRequest,
+  trustedRoots: MediaRoot[],
   proposal: typeof UPLOAD_PERMISSION_PROPOSAL = UPLOAD_PERMISSION_PROPOSAL,
 ): { ok: boolean; errors: string[] } {
   const errors: string[] = [];
@@ -327,16 +385,22 @@ export function validateUploadPermissionRequest(
   }
 
   const allowedLabels = new Set<string>(proposal.mediaRootLabels);
-  const permittedRoots: Array<{ label: string; real: string }> = [];
-  if (!Array.isArray(request.roots) || request.roots.length === 0) {
+  const permittedRoots: PermittedRoot[] = [];
+  const seenLabels = new Set<string>();
+  if (!Array.isArray(trustedRoots) || trustedRoots.length === 0) {
     errors.push("at least one permitted media root is required");
   } else {
-    for (const root of request.roots) {
+    for (const root of trustedRoots) {
       if (!root || typeof root.label !== "string" || !allowedLabels.has(root.label)) {
         errors.push(`root label "${String(root?.label)}" is not permitted`);
         continue;
       }
-      if (typeof root.path !== "string" || root.path.length === 0 || root.path.includes("\0")) {
+      if (seenLabels.has(root.label)) {
+        errors.push(`root "${root.label}" is declared more than once`);
+        continue;
+      }
+      seenLabels.add(root.label);
+      if (typeof root.path !== "string" || root.path.length === 0 || root.path.includes("\0") || !path.isAbsolute(root.path)) {
         errors.push(`root "${root.label}" has an invalid path`);
         continue;
       }
@@ -353,43 +417,50 @@ export function validateUploadPermissionRequest(
     }
   }
 
-  if (typeof request.mediaPath !== "string" || request.mediaPath.length === 0 || request.mediaPath.includes("\0")) {
-    errors.push("media path is invalid");
-  } else {
-    try {
-      const stat = fs.lstatSync(request.mediaPath);
-      if (stat.isSymbolicLink()) {
-        errors.push("media path must not be a symlink");
-      } else if (!stat.isFile()) {
-        errors.push("media path must be a regular file");
-      } else {
-        const real = fs.realpathSync(request.mediaPath);
-        if (!permittedRoots.some((root) => real === root.real || real.startsWith(root.real + path.sep))) {
-          errors.push("media path escapes the permitted media roots");
-        }
-        const extension = path.extname(real).toLowerCase();
-        if (!(proposal.mediaExtensions as readonly string[]).includes(extension)) {
-          errors.push(`media type "${extension || "(none)"}" is not approved`);
-        }
-      }
-    } catch {
-      errors.push("media path does not exist");
-    }
-  }
+  const mediaReal = validateMediaFile(
+    request.mediaPath,
+    permittedRoots,
+    proposal.mediaExtensions,
+    (message) => errors.push(message),
+    "media path",
+  );
 
-  if (request.argv !== undefined) {
-    if (!Array.isArray(request.argv)) {
-      errors.push("argv must be an array");
-    } else {
-      for (const argument of request.argv) {
-        if (typeof argument !== "string") { errors.push("every argv element must be a string"); continue; }
-        if (SHELL_CHAINING.test(argument)) errors.push("shell chaining is not permitted");
-        if (ALTERNATE_ENDPOINT_FLAG.test(argument)) errors.push(`alternate endpoint flag "${argument}" is not permitted`);
-        if (URL_SCHEME.test(argument)) errors.push("alternate host or URL is not permitted");
+  if (!Array.isArray(request.argv)) {
+    errors.push("argv must be the canonical upload argument vector");
+  } else {
+    const argv = request.argv;
+    for (const argument of argv) {
+      if (typeof argument !== "string") {
+        errors.push("every argv element must be a string");
+        continue;
       }
-      const cdpAt = request.argv.indexOf("--cdp");
-      if (cdpAt !== -1 && request.argv[cdpAt + 1] !== proposal.endpoint) {
-        errors.push(`--cdp must be exactly "${proposal.endpoint}"`);
+      if (SHELL_CHAINING.test(argument)) errors.push("shell chaining is not permitted");
+      if (URL_SCHEME.test(argument)) errors.push("alternate host or URL is not permitted");
+    }
+
+    const canonical =
+      `argv must be exactly --cdp ${proposal.endpoint} ${proposal.uploadVerb} <selector> <media path>`;
+    if (argv.length !== proposal.uploadArgc) {
+      errors.push(canonical);
+    } else if (argv[0] !== "--cdp") {
+      errors.push(canonical);
+    } else if (argv[1] !== proposal.endpoint) {
+      errors.push(`--cdp must be exactly "${proposal.endpoint}"`);
+    } else if (argv[2] !== proposal.uploadVerb) {
+      errors.push(canonical);
+    } else {
+      if (typeof argv[3] !== "string" || !UPLOAD_SELECTOR_RE.test(argv[3])) {
+        errors.push("upload selector must be a bounded, non-flag selector");
+      }
+      const operandReal = validateMediaFile(
+        argv[4],
+        permittedRoots,
+        proposal.mediaExtensions,
+        (message) => errors.push(message),
+        "upload operand",
+      );
+      if (operandReal !== undefined && mediaReal !== undefined && operandReal !== mediaReal) {
+        errors.push("upload operand must be the exact media path this request validated");
       }
     }
   }

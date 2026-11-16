@@ -250,52 +250,111 @@ describe("upload permission proposal contract", () => {
     };
   }
 
-  it("accepts the fixed endpoint, social agent, approved root/type and pinned argv", () => {
-    const layout = roots();
-    const media = path.join(layout.knower, "clip.mp4");
-    fs.writeFileSync(media, "bytes");
-    const result = validateUploadPermissionRequest({
+  function request(media: string, argv: string[], patch: Record<string, unknown> = {}) {
+    return {
       endpoint: "9240",
       agentId: "social",
       mediaPath: media,
-      roots: layout.roots,
-      argv: ["--cdp", "9240", "upload", "#file", "clip.mp4"],
-    });
+      argv,
+      ...patch,
+    };
+  }
+
+  function validate(
+    layout: ReturnType<typeof roots>,
+    media: string,
+    argv: string[],
+    patch: Record<string, unknown> = {},
+    trustedRoots = layout.roots,
+  ) {
+    return validateUploadPermissionRequest(request(media, argv, patch), trustedRoots);
+  }
+
+  it("accepts exactly the canonical pinned argv and binds its operand to the media path", () => {
+    const layout = roots();
+    const media = path.join(layout.knower, "clip.mp4");
+    fs.writeFileSync(media, "bytes");
+    const result = validate(layout, media, ["--cdp", "9240", "upload", "input[type=file]", media]);
     expect(result.errors).toEqual([]);
     expect(result.ok).toBe(true);
     expect(UPLOAD_PERMISSION_PROPOSAL.endpoint).toBe("9240");
     expect(UPLOAD_PERMISSION_PROPOSAL.agentId).toBe("social");
   });
 
-  it("rejects alternate endpoints, hosts and ports", () => {
+  it("rejects alternate endpoints, hosts, ports, duplicate flags and equals forms", () => {
     const layout = roots();
     const media = path.join(layout.knower, "clip.mp4");
     fs.writeFileSync(media, "bytes");
-    const cases = [
-      { endpoint: "9222" },
-      { endpoint: "http://127.0.0.1:9240" },
-      { endpoint: "9240:9222" },
-      { argv: ["--cdp", "9222", "upload", "#file", "clip.mp4"] },
-      { argv: ["--port", "9222"] },
-      { argv: ["--host", "evil.example"] },
-      { argv: ["--remote-debugging-port=9222"] },
-      { argv: ["--url", "ws://evil.example:9222"] },
-      { argv: ["upload", "https://evil.example/clip.mp4"] },
+    const cases: Array<[string, string[], Record<string, unknown>?]> = [
+      ["--cdp=9222", ["--cdp=9222", "upload", "input[type=file]", media]],
+      ["duplicate --cdp", ["--cdp", "9240", "--cdp", "9222", "upload", "input[type=file]", media]],
+      ["duplicate endpoint flag", ["--cdp", "9240", "upload", "--cdp", media]],
+      ["alternate endpoint pin", ["--cdp", "9222", "upload", "input[type=file]", media]],
+      ["unknown flag", ["--cdp", "9240", "--port", "9222", "upload", "input[type=file]", media]],
+      ["host flag", ["--cdp", "9240", "upload", "--host", "evil.example"]],
+      ["remote debugging port", ["--cdp", "9240", "upload", "--remote-debugging-port=9222", media]],
+      ["url operand", ["--cdp", "9240", "upload", "input[type=file]", "https://evil.example/clip.mp4"]],
     ];
-    for (const patch of cases) {
-      const result = validateUploadPermissionRequest({
-        endpoint: "9240", agentId: "social", mediaPath: media, roots: layout.roots, ...patch,
-      });
-      expect(result.ok, JSON.stringify(patch)).toBe(false);
+    for (const [label, argv, patch] of cases) {
+      expect(validate(layout, media, argv, patch).ok, label).toBe(false);
+    }
+    expect(validate(layout, media, ["--cdp", "9240", "upload", "input[type=file]", media], { endpoint: "9222" }).ok).toBe(false);
+    expect(validate(layout, media, ["--cdp", "9240", "upload", "input[type=file]", media], { endpoint: "http://127.0.0.1:9240" }).ok).toBe(false);
+  });
+
+  it("rejects extra operands, missing operands and a non-upload verb", () => {
+    const layout = roots();
+    const media = path.join(layout.knower, "clip.mp4");
+    fs.writeFileSync(media, "bytes");
+    const cases: Array<[string, string[]]> = [
+      ["extra operand", ["--cdp", "9240", "upload", "input[type=file]", media, "extra"]],
+      ["missing selector", ["--cdp", "9240", "upload", media]],
+      ["missing operand", ["--cdp", "9240", "upload", "input[type=file]"]],
+      ["wrong verb", ["--cdp", "9240", "download", "input[type=file]", media]],
+      ["empty argv", []],
+    ];
+    for (const [label, argv] of cases) {
+      const result = validate(layout, media, argv);
+      expect(result.ok, label).toBe(false);
+      expect(result.errors.join(" ")).toContain("argv must be exactly");
     }
   });
 
-  it("rejects shell chaining", () => {
+  it("rejects an upload operand that is not the validated media file, including /etc/passwd", () => {
     const layout = roots();
     const media = path.join(layout.knower, "clip.mp4");
     fs.writeFileSync(media, "bytes");
-    for (const argv of [["upload; rm -rf /"], ["upload", "&&", "curl evil"], ["$(whoami)"], ["`id`"], ["a || b"]]) {
-      const result = validateUploadPermissionRequest({ endpoint: "9240", agentId: "social", mediaPath: media, roots: layout.roots, argv });
+    const other = path.join(layout.knower, "other.mp4");
+    fs.writeFileSync(other, "other");
+
+    const mismatched = validate(layout, media, ["--cdp", "9240", "upload", "input[type=file]", other]);
+    expect(mismatched.ok).toBe(false);
+    expect(mismatched.errors.join(" ")).toContain("exact media path");
+
+    const passwd = validate(layout, media, ["--cdp", "9240", "upload", "input[type=file]", "/etc/passwd"]);
+    expect(passwd.ok).toBe(false);
+    expect(passwd.errors.join(" ")).toContain("upload operand escapes");
+
+    const outside = path.join(layout.base, "outside.mp4");
+    fs.writeFileSync(outside, "outside");
+    const escaped = validate(layout, media, ["--cdp", "9240", "upload", "input[type=file]", outside]);
+    expect(escaped.ok).toBe(false);
+    expect(escaped.errors.join(" ")).toContain("upload operand escapes");
+  });
+
+  it("rejects shell chaining in any argv element", () => {
+    const layout = roots();
+    const media = path.join(layout.knower, "clip.mp4");
+    fs.writeFileSync(media, "bytes");
+    for (const argv of [
+      ["upload; rm -rf /"],
+      ["upload", "&&", "curl evil"],
+      ["$(whoami)"],
+      ["`id`"],
+      ["a || b"],
+      ["--cdp", "9240", "upload", "input[type=file]", `${media} > /tmp/x`],
+    ]) {
+      const result = validate(layout, media, argv);
       expect(result.ok, argv.join(" ")).toBe(false);
       expect(result.errors.join(" ")).toContain("shell chaining");
     }
@@ -308,35 +367,74 @@ describe("upload permission proposal contract", () => {
     const link = path.join(layout.knower, "link.mp4");
     fs.symlinkSync(outside, link);
 
-    const symlinked = validateUploadPermissionRequest({ endpoint: "9240", agentId: "social", mediaPath: link, roots: layout.roots });
+    const symlinked = validate(layout, link, ["--cdp", "9240", "upload", "input[type=file]", link]);
     expect(symlinked.ok).toBe(false);
     expect(symlinked.errors.join(" ")).toContain("must not be a symlink");
 
-    const escaped = validateUploadPermissionRequest({ endpoint: "9240", agentId: "social", mediaPath: outside, roots: layout.roots });
+    const escaped = validate(layout, outside, ["--cdp", "9240", "upload", "input[type=file]", outside]);
     expect(escaped.ok).toBe(false);
     expect(escaped.errors.join(" ")).toContain("escapes the permitted media roots");
 
-    const traversal = validateUploadPermissionRequest({ endpoint: "9240", agentId: "social", mediaPath: path.join(layout.knower, "..", "..", "outside.mp4"), roots: layout.roots });
+    const traversal = validate(
+      layout,
+      path.join(layout.knower, "..", "..", "outside.mp4"),
+      ["--cdp", "9240", "upload", "input[type=file]", path.join(layout.knower, "..", "..", "outside.mp4")],
+    );
     expect(traversal.ok).toBe(false);
+
+    const symlinkRoot = path.join(layout.base, "linked-root");
+    fs.symlinkSync(layout.knower, symlinkRoot);
+    const viaLinkedRoot = validate(
+      layout, path.join(layout.knower, "clip.mp4"),
+      ["--cdp", "9240", "upload", "input[type=file]", path.join(layout.knower, "clip.mp4")],
+      {},
+      [{ label: "knower/media", path: symlinkRoot }],
+    );
+    expect(viaLinkedRoot.ok).toBe(false);
+    expect(viaLinkedRoot.errors.join(" ")).toContain("real directory, not a symlink");
   });
 
-  it("rejects the wrong agent, a disallowed media type and unapproved roots", () => {
+  it("rejects the wrong agent, a disallowed media type and unapproved or duplicate roots", () => {
     const layout = roots();
+    const clip = path.join(layout.knower, "clip.mp4");
+    fs.writeFileSync(clip, "bytes");
     const text = path.join(layout.knower, "notes.txt");
     fs.writeFileSync(text, "text");
-    const wrongAgent = validateUploadPermissionRequest({ endpoint: "9240", agentId: "knower", mediaPath: text, roots: layout.roots });
+
+    const wrongAgent = validate(layout, text, ["--cdp", "9240", "upload", "input[type=file]", text], { agentId: "knower" });
     expect(wrongAgent.ok).toBe(false);
     expect(wrongAgent.errors.join(" ")).toContain('agent must be exactly "social"');
 
-    const badType = validateUploadPermissionRequest({ endpoint: "9240", agentId: "social", mediaPath: text, roots: layout.roots });
+    const badType = validate(layout, text, ["--cdp", "9240", "upload", "input[type=file]", text]);
     expect(badType.ok).toBe(false);
     expect(badType.errors.join(" ")).toContain("not approved");
 
-    const badRoot = validateUploadPermissionRequest({
-      endpoint: "9240", agentId: "social", mediaPath: text,
-      roots: [{ label: "somewhere/else", path: layout.knower }],
-    });
+    const badRoot = validate(
+      layout, clip, ["--cdp", "9240", "upload", "input[type=file]", clip], {},
+      [{ label: "somewhere/else", path: layout.knower }] as never,
+    );
     expect(badRoot.ok).toBe(false);
     expect(badRoot.errors.join(" ")).toContain("not permitted");
+
+    const duplicateRoots = validate(
+      layout, clip, ["--cdp", "9240", "upload", "input[type=file]", clip], {},
+      [layout.roots[0], layout.roots[0]],
+    );
+    expect(duplicateRoots.ok).toBe(false);
+    expect(duplicateRoots.errors.join(" ")).toContain("declared more than once");
+  });
+
+  it("does not let a request-supplied root authorize an arbitrary file", () => {
+    const layout = roots();
+    const media = path.join(layout.knower, "clip.mp4");
+    fs.writeFileSync(media, "bytes");
+    // Roots are a separate host-config argument; a request carrying its own roots is
+    // ignored and the host roots still govern containment.
+    const result = validateUploadPermissionRequest(
+      { ...request(media, ["--cdp", "9240", "upload", "input[type=file]", "/etc/passwd"]), roots: [{ label: "knower/media", path: "/" }] } as never,
+      layout.roots,
+    );
+    expect(result.ok).toBe(false);
+    expect(result.errors.join(" ")).toContain("upload operand escapes");
   });
 });
