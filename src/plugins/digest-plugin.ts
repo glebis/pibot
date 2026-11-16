@@ -9,6 +9,18 @@ import {
   type DigestSubjectSearch,
   type DigestVerdictView,
 } from "../core/digest-verdict.js";
+import {
+  contractFingerprint,
+  contractOccurrenceKey,
+  contractVerdict,
+  isDuplicateSummary,
+  mergeRecorded,
+  normalizeContract,
+  scopeConfirmationRequired,
+  subjectKey,
+  type DigestContract,
+  type DigestPhase,
+} from "../core/digest-contract.js";
 
 /**
  * Shared plugin: canonical verdict for the daily proactive-research digest (bd pibot-jiqv).
@@ -17,6 +29,11 @@ import {
  * came out as "Thin wire — completed" (Nov 4 08:07 CET). THIN means searched-and-empty; it is
  * not a synonym for "no evidence yet". This plugin is the only place that decides, and it
  * refuses to accept a `thin` claim whose recorded searches were not all completed.
+ *
+ * A scheduled occurrence also carries an immutable contract (bd pibot-sfsv): the authorized
+ * scope, the owner's exclusions, the cutoff and its timezone, and a canonical workflow identity.
+ * The contract is persisted with the verdict, so delegation, a timeout and a late reply all refer
+ * to the SAME authorized occurrence — a late reply can complete it, never shrink or re-scope it.
  *
  * Nothing here searches, schedules or sends: the caller records what actually happened for each
  * subject and the plugin returns the verdict, the owner-facing headline and the gap reasons.
@@ -33,6 +50,15 @@ interface StoredVerdict {
   date: string;
   view: DigestVerdictView;
   subjects: DigestSubjectSearch[];
+  /** immutable scheduled-occurrence contract this verdict belongs to (bd pibot-sfsv) */
+  contract?: DigestContract;
+  /** canonical occurrence identity derived from the contract */
+  occurrence?: string;
+  /** contract fingerprint, so a re-scope is detectable */
+  fingerprint?: string;
+  phase?: DigestPhase;
+  /** the occurrence was fully covered when this summary was recorded */
+  settled?: boolean;
 }
 
 const SUBJECT_SCHEMA = Type.Object({
@@ -40,11 +66,22 @@ const SUBJECT_SCHEMA = Type.Object({
   state: Type.Union([
     Type.Literal("completed"),
     Type.Literal("running"),
+    Type.Literal("awaiting_owner"),
     Type.Literal("deferred"),
     Type.Literal("failed"),
-  ], { description: "What actually happened to this subject's search: completed, still running, not searched (deferred), or failed" }),
+  ], { description: "What actually happened to this subject's search: completed, still running, waiting on the owner instead of searching, not searched (deferred), or failed" }),
   qualified: Type.Optional(Type.Number({ description: "How many results met the inclusion bar. Only meaningful when state=completed; omit it while a search is still running" })),
   note: Type.Optional(Type.String({ description: "Short honest reason kept with a missed window, e.g. 'researcher still scraping'" })),
+});
+
+const CONTRACT_SCHEMA = Type.Object({
+  workflowId: Type.String({ description: "Canonical identity of the scheduled workflow occurrence, e.g. the schedule id — the SAME value on every call for this occurrence" }),
+  scope: Type.Array(Type.String(), { minItems: 0, description: "Subjects authorized for this occurrence" }),
+  exclusions: Type.Optional(Type.Array(Type.String(), { description: "Subjects the owner explicitly excluded. Pass [] when none were excluded; OMIT it only when exclusions were never captured — then coverage is incomplete" })),
+  cutoffAt: Type.Number({ description: "Epoch ms by which results had to land; later evidence is a late reply, not a new search" }),
+  timeZone: Type.String({ description: "IANA timezone the cutoff is expressed in, e.g. Europe/Berlin" }),
+  authorizedAt: Type.Optional(Type.Number({ description: "When the scope was authorized (epoch ms)" })),
+  authorization: Type.Optional(Type.Union([Type.Literal("scheduled"), Type.Literal("owner")], { description: "Who authorized the scope. A scheduled scope needs no reconfirmation" })),
 });
 
 type LateDetails =
@@ -88,24 +125,89 @@ export function digestPlugin(deps: DigestPluginDeps): InlineExtension {
   return {
     name: "digest",
     factory: (pi) => {
+      /** Today's stored contract for one workflow, if the recorded occurrence still names it. */
+      const recorded = (workflowId: string | undefined): DigestContract | undefined => {
+        const previous = read();
+        if (!previous?.contract) return undefined;
+        if (!workflowId) return previous.contract;
+        return subjectKey(previous.contract.workflowId) === subjectKey(workflowId) ? previous.contract : undefined;
+      };
+
       pi.registerTool({
         name: "digest_verdict",
         label: "Digest verdict",
         description: [
           `Decide the daily research-digest verdict from what actually happened to each subject's search, and get the wording to report.`,
-          `THIN is returned only when EVERY subject was searched and nothing qualified. A search that is still running, was deferred, or failed is PARTIAL/UNAVAILABLE, never thin — report that state honestly and do not pad or guess.`,
+          `THIN is returned only when EVERY subject was searched and nothing qualified. A search that is still running, is waiting on the owner, was deferred, or failed is PARTIAL/UNAVAILABLE, never thin — report that state honestly and do not pad or guess.`,
+          `Pass the scheduled occurrence's contract (workflowId, scope, exclusions, cutoffAt, timeZone) so the scope, the exclusions and the cutoff survive a timeout or a late reply; an already authorized scheduled scope needs no reconfirmation.`,
           `Call it right before reporting the digest, with one entry per active subject.`,
         ].join(" "),
         parameters: Type.Object({
           subjects: Type.Array(SUBJECT_SCHEMA, { minItems: 0, description: "One entry per active research subject" }),
+          contract: Type.Optional(CONTRACT_SCHEMA),
         }),
         async execute(_toolCallId, params) {
           const subjects = normalizeSubjects(params.subjects);
-          const view = digestVerdict(subjects);
-          write({ date: date(), view, subjects });
+          const stored = params.contract ? normalizeContract(params.contract as Partial<DigestContract>) : undefined;
+          let view: DigestVerdictView;
+          const extra: {
+            contract?: DigestContract;
+            occurrence?: string;
+            fingerprint?: string;
+            phase?: DigestPhase;
+            settled?: boolean;
+            coverage?: unknown;
+            scopeCheck?: unknown;
+            duplicateSummary?: boolean;
+          } = {};
+          if (stored) {
+            // A gap that makes the occurrence unnameable cannot produce a verdict: say so
+            // instead of inventing a scope or a window (bd pibot-sfsv).
+            if (!stored.contract) {
+              const detail = stored.gaps.map((gap) => gap.detail).join("; ");
+              return {
+                content: [{ type: "text", text: `Cannot record a digest verdict: the scheduled contract is incomplete (${detail}).` }],
+                details: { ok: false, verdict: "unavailable", gaps: stored.gaps.map((gap) => gap.detail) },
+              };
+            }
+            const result = contractVerdict(stored.contract, subjects, { now: (deps.now ?? Date.now)() });
+            view = result.view;
+            const settled = result.phase === "settled";
+            // One final summary per occurrence: repeating an identical settled verdict for the
+            // same contract is a duplicate, not new information for the owner (bd pibot-sfsv).
+            const before = read();
+            const duplicateSummary = isDuplicateSummary(
+              before
+                ? { occurrence: before.occurrence, fingerprint: before.fingerprint, headline: before.view?.headline, settled: before.settled }
+                : undefined,
+              {
+                occurrence: result.occurrenceKey,
+                fingerprint: contractFingerprint(stored.contract),
+                headline: view.headline,
+                settled,
+              },
+            );
+            extra.contract = stored.contract;
+            extra.occurrence = result.occurrenceKey;
+            extra.fingerprint = contractFingerprint(stored.contract);
+            extra.phase = result.phase;
+            extra.settled = settled;
+            extra.coverage = result.coverage;
+            extra.scopeCheck = scopeConfirmationRequired(stored.contract, subjects.map((entry) => entry.subject));
+            extra.duplicateSummary = duplicateSummary;
+            if (duplicateSummary) {
+              return {
+                content: [{ type: "text", text: `This occurrence (${result.occurrenceKey}) already has this final summary; no duplicate was recorded or sent.\n${render(view)}` }],
+                details: { ok: true, verdict: view.verdict, headline: view.headline, gaps: view.gaps, covered: view.covered, ...extra },
+              };
+            }
+          } else {
+            view = digestVerdict(subjects);
+          }
+          write({ date: date(), view, subjects, ...extra });
           return {
             content: [{ type: "text", text: render(view) }],
-            details: { ok: true, verdict: view.verdict, headline: view.headline, gaps: view.gaps, covered: view.covered },
+            details: { ok: true, verdict: view.verdict, headline: view.headline, gaps: view.gaps, covered: view.covered, ...extra },
           };
         },
       });
@@ -115,10 +217,12 @@ export function digestPlugin(deps: DigestPluginDeps): InlineExtension {
         label: "Late digest result",
         description: [
           `Fold a LATE digest result into the verdict you already reported, without searching anything again.`,
-          `Pass the same subjects with the finished search now marked completed. The reply says what changed and is explicit that no subject was searched twice and that the earlier report stands as sent — never re-search or resend the earlier digest.`,
+          `Pass the same subjects with the finished search now marked completed, and the SAME contract when the earlier verdict carried one; a subject omitted from the late call keeps its recorded state, so the authorized scope cannot shrink by omission.`,
+          `The reply says what changed and is explicit that no subject was searched twice and that the earlier report stands as sent — never re-search or resend the earlier digest.`,
         ].join(" "),
         parameters: Type.Object({
           subjects: Type.Array(SUBJECT_SCHEMA, { minItems: 0, description: "The same subject list, with the late completion folded in" }),
+          contract: Type.Optional(CONTRACT_SCHEMA),
         }),
         async execute(_toolCallId, params): Promise<{ content: Array<{ type: "text"; text: string }>; details: LateDetails }> {
           const previous = read();
@@ -128,13 +232,74 @@ export function digestPlugin(deps: DigestPluginDeps): InlineExtension {
               details: { ok: false as const, reason: "no-previous-verdict" },
             };
           }
-          const subjects = normalizeSubjects(params.subjects);
-          const { view, changed } = reconcileLateDigest(previous.view, subjects);
-          if (changed) write({ date: previous.date, view, subjects });
+          // A late reply must not silently replace the authorized contract with a new one.
+          if (previous.contract && params.contract) {
+            const candidate = normalizeContract({ ...params.contract, authorization: previous.contract.authorization } as Partial<DigestContract>);
+            if (!candidate.contract || contractFingerprint(candidate.contract) !== contractFingerprint(previous.contract)) {
+              return {
+                content: [{ type: "text" as const, text: `Refusing the late result: it does not carry the authorized contract for ${previous.occurrence ?? "this occurrence"}. A late reply completes the recorded scope; it cannot re-scope or re-authorize it.` }],
+                details: { ok: false as const, reason: "contract-mismatch" },
+              };
+            }
+          }
+          // Subjects the late call omits keep their recorded state: the scope is fixed.
+          // The raw entries are passed through so an OMITTED qualified count inherits the
+          // recorded one while an explicitly stated count (including 0) is honoured.
+          const subjects = mergeRecorded(previous.subjects ?? [], params.subjects);
+          let changed: boolean;
+          let view: DigestVerdictView;
+          if (previous.contract) {
+            const result = contractVerdict(previous.contract, subjects, { now: (deps.now ?? Date.now)(), late: true });
+            view = result.view;
+            changed = view.verdict !== previous.view.verdict || view.headline !== previous.view.headline;
+            if (changed) {
+              write({
+                date: previous.date,
+                view,
+                subjects,
+                contract: previous.contract,
+                occurrence: result.occurrenceKey,
+                fingerprint: contractFingerprint(previous.contract),
+                phase: result.phase,
+                settled: result.phase === "settled",
+              });
+            }
+          } else {
+            const result = reconcileLateDigest(previous.view, subjects);
+            view = result.view;
+            changed = result.changed;
+            if (changed) write({ date: previous.date, view, subjects });
+          }
           const note = changed ? describeLateDigestChange(previous.view, view) : "Late digest result: no change — the recorded searches already produced this verdict. Nothing was searched again.";
           return {
             content: [{ type: "text" as const, text: `${note}\n${render(view)}` }],
             details: { ok: true as const, changed, resubmitted: false as const, verdict: view.verdict },
+          };
+        },
+      });
+
+      pi.registerTool({
+        name: "digest_scope_check",
+        label: "Digest scope check",
+        description: [
+          `Decide whether a research scope question still needs the owner, before asking it.`,
+          `An already authorized scheduled scope does NOT need reconfirmation — asking burns the run's deadline and the answer can arrive after the task has already failed. Call this with the subjects you are about to search; a subject outside the authorized scope still needs authorization.`,
+          `Pass the contract inline, or pass workflowId to read today's stored contract instead of retyping it.`,
+        ].join(" "),
+        parameters: Type.Object({
+          subjects: Type.Array(Type.String(), { minItems: 0, description: "Subjects you are about to search" }),
+          workflowId: Type.Optional(Type.String({ description: "Read the stored contract for this workflow instead of passing it inline" })),
+          contract: Type.Optional(CONTRACT_SCHEMA),
+        }),
+        async execute(_toolCallId, params) {
+          const stored = params.contract ? normalizeContract(params.contract as Partial<DigestContract>).contract : recorded(params.workflowId);
+          const check = scopeConfirmationRequired(stored, params.subjects);
+          const text = check.required
+            ? `Scope confirmation required: ${check.reason}.`
+            : `No scope confirmation needed: ${check.reason}.`;
+          return {
+            content: [{ type: "text", text }],
+            details: { required: check.required, reason: check.reason, occurrence: stored ? contractOccurrenceKey(stored) : undefined },
           };
         },
       });

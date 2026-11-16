@@ -130,3 +130,208 @@ describe("digest verdict plugin (bd pibot-jiqv)", () => {
     expect(fs.readFileSync(file, "utf8")).toBe(before);
   });
 });
+
+describe("scheduled digest contract (bd pibot-sfsv)", () => {
+  let agentDir: string;
+  let tools: Map<string, Tool>;
+  const NOW = Date.UTC(2026, 10, 15, 7, 8, 30); // Nov 15 08:08 CET, mid-failed-run
+  const CUTOFF = Date.UTC(2026, 10, 15, 7, 0);   // the 8-minute task's actual deadline
+
+  const CONTRACT = {
+    workflowId: "sc_igkw5m",
+    scope: ["ai-agents", "local-llms"],
+    exclusions: ["crypto-noise"],
+    cutoffAt: CUTOFF,
+    timeZone: "Europe/Berlin",
+    authorizedAt: Date.UTC(2026, 10, 14, 20, 0),
+    authorization: "scheduled" as const,
+  };
+
+  beforeEach(() => {
+    agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-digest-contract-"));
+    const { pi, tools: t } = captureTools();
+    factoryOf(digestPlugin({ agentId: "knower", agentDir, now: () => NOW }))(pi);
+    tools = t;
+  });
+  afterEach(() => { fs.rmSync(agentDir, { recursive: true, force: true }); });
+
+  const call = (name: string, args: Record<string, unknown>) =>
+    tools.get(name)!.execute("t", args) as Promise<{ content: Array<{ text: string }>; details: Record<string, unknown> }>;
+
+  it("persists the immutable contract with the verdict", async () => {
+    await call("digest_verdict", {
+      subjects: [
+        { subject: "ai-agents", state: "completed", qualified: 2 },
+        { subject: "local-llms", state: "completed", qualified: 1 },
+      ],
+      contract: CONTRACT,
+    });
+    const stored = JSON.parse(fs.readFileSync(path.join(agentDir, "state", "digest-verdict.json"), "utf8"));
+    expect(stored.contract).toMatchObject({ workflowId: "sc_igkw5m", exclusions: ["crypto-noise"] });
+    expect(stored.occurrence).toBe("sc_igkw5m@2026-11-15");
+    expect(stored.phase).toBe("settled");
+  });
+
+  it("reports incomplete coverage as partial, never thin, when a scoped subject was not searched", async () => {
+    const r = await call("digest_verdict", {
+      subjects: [{ subject: "ai-agents", state: "completed", qualified: 0 }],
+      contract: CONTRACT,
+    });
+    expect(r.details.verdict).toBe("partial");
+    expect(r.content[0].text).not.toContain("Thin wire");
+    expect(r.content[0].text).toContain("local-llms: in the scheduled scope but not searched");
+  });
+
+  it("does not call a valid empty completed scope thin when exclusions were never declared", async () => {
+    const { exclusions: _omitted, ...noExclusions } = CONTRACT;
+    const r = await call("digest_verdict", {
+      subjects: [
+        { subject: "ai-agents", state: "completed", qualified: 0 },
+        { subject: "local-llms", state: "completed", qualified: 0 },
+      ],
+      contract: noExclusions,
+    });
+    expect(r.details.verdict).toBe("partial");
+    expect(r.content[0].text).toContain("exclusions were never declared");
+  });
+
+  it("refuses to record a verdict for a contract that names no workflow", async () => {
+    const { workflowId: _drop, ...noWorkflow } = CONTRACT;
+    const r = await call("digest_verdict", { subjects: [], contract: noWorkflow });
+    expect(r.details).toMatchObject({ ok: false, verdict: "unavailable" });
+    expect(r.content[0].text).toContain("contract is incomplete");
+    expect(fs.existsSync(path.join(agentDir, "state", "digest-verdict.json"))).toBe(false);
+  });
+
+  it("marks a run that stopped to confirm an already authorized scope as a defect, not as research", async () => {
+    const r = await call("digest_verdict", {
+      subjects: [
+        { subject: "ai-agents", state: "awaiting_owner", note: "asked to confirm scope" },
+        { subject: "local-llms", state: "completed", qualified: 1 },
+      ],
+      contract: CONTRACT,
+    });
+    expect(r.details.phase).toBe("owner-wait");
+    expect(r.details.verdict).toBe("partial");
+    expect(r.content[0].text).toContain("waiting on the owner instead of searching");
+    expect(r.content[0].text).toContain("already authorizes this scope");
+  });
+
+  it("reports an owner-wait with no completed search as unavailable, never as a quiet day", async () => {
+    const r = await call("digest_verdict", {
+      subjects: [{ subject: "ai-agents", state: "awaiting_owner" }],
+      contract: CONTRACT,
+    });
+    expect(r.details.verdict).toBe("unavailable");
+    expect(r.content[0].text).toContain("NOT a thin day");
+  });
+
+  it("rejects a late result that tries to rewrite the authorized scope", async () => {
+    await call("digest_verdict", {
+      subjects: [
+        { subject: "ai-agents", state: "running" },
+        { subject: "local-llms", state: "running" },
+      ],
+      contract: CONTRACT,
+    });
+    const r = await call("digest_late_result", {
+      subjects: [{ subject: "ai-agents", state: "completed", qualified: 2 }],
+      contract: { ...CONTRACT, scope: ["ai-agents"] },
+    });
+    expect(r.details).toMatchObject({ ok: false, reason: "contract-mismatch" });
+    expect(r.content[0].text).toContain("cannot re-scope or re-authorize");
+  });
+
+  it("keeps the recorded scope when a late reply omits a subject", async () => {
+    await call("digest_verdict", {
+      subjects: [
+        { subject: "ai-agents", state: "running" },
+        { subject: "local-llms", state: "running" },
+      ],
+      contract: CONTRACT,
+    });
+    const r = await call("digest_late_result", {
+      subjects: [{ subject: "ai-agents", state: "completed", qualified: 2 }],
+      contract: CONTRACT,
+    });
+    expect(r.details).toMatchObject({ ok: true, changed: true, resubmitted: false, verdict: "partial" });
+    const stored = JSON.parse(fs.readFileSync(path.join(agentDir, "state", "digest-verdict.json"), "utf8"));
+    expect(stored.subjects.map((entry: { subject: string }) => entry.subject)).toEqual(["ai-agents", "local-llms"]);
+    expect(stored.subjects[1].state).toBe("running");
+  });
+
+  it("upgrades to a real thin day only when the late result completes every scoped subject", async () => {
+    await call("digest_verdict", {
+      subjects: [
+        { subject: "ai-agents", state: "completed", qualified: 0 },
+        { subject: "local-llms", state: "running" },
+      ],
+      contract: CONTRACT,
+    });
+    const r = await call("digest_late_result", {
+      subjects: [
+        { subject: "ai-agents", state: "completed", qualified: 0 },
+        { subject: "local-llms", state: "completed", qualified: 0 },
+      ],
+      contract: CONTRACT,
+    });
+    expect(r.details).toMatchObject({ changed: true, resubmitted: false, verdict: "thin" });
+  });
+
+  it("tells the caller not to ask for scope confirmation the schedule already grants", async () => {
+    await call("digest_verdict", {
+      subjects: [
+        { subject: "ai-agents", state: "running" },
+        { subject: "local-llms", state: "running" },
+      ],
+      contract: CONTRACT,
+    });
+    const r = await call("digest_scope_check", { subjects: ["ai-agents", "local-llms"], workflowId: "sc_igkw5m" });
+    expect(r.details).toMatchObject({ required: false, occurrence: "sc_igkw5m@2026-11-15" });
+    expect(r.content[0].text).toContain("No scope confirmation needed");
+  });
+
+  it("still requires authorization for a subject outside the recorded scope", async () => {
+    await call("digest_verdict", {
+      subjects: [{ subject: "ai-agents", state: "running" }],
+      contract: CONTRACT,
+    });
+    const r = await call("digest_scope_check", { subjects: ["ai-agents", "wild-new-topic"], workflowId: "sc_igkw5m" });
+    expect(r.details.required).toBe(true);
+    expect(r.content[0].text).toContain("wild-new-topic");
+  });
+
+  it("records one final summary per occurrence instead of duplicating an unchanged settled verdict", async () => {
+    const subjects = [
+      { subject: "ai-agents", state: "completed", qualified: 2 },
+      { subject: "local-llms", state: "completed", qualified: 1 },
+    ];
+    const first = await call("digest_verdict", { subjects, contract: CONTRACT });
+    expect(first.details).toMatchObject({ duplicateSummary: false, settled: true });
+    const file = path.join(agentDir, "state", "digest-verdict.json");
+    const afterFirst = fs.readFileSync(file, "utf8");
+
+    const second = await call("digest_verdict", { subjects, contract: CONTRACT });
+    expect(second.details).toMatchObject({ duplicateSummary: true });
+    expect(second.content[0].text).toContain("no duplicate was recorded or sent");
+    expect(fs.readFileSync(file, "utf8")).toBe(afterFirst);
+  });
+
+  it("does not suppress a changed verdict for the same occurrence", async () => {
+    await call("digest_verdict", {
+      subjects: [
+        { subject: "ai-agents", state: "completed", qualified: 2 },
+        { subject: "local-llms", state: "running" },
+      ],
+      contract: CONTRACT,
+    });
+    const r = await call("digest_verdict", {
+      subjects: [
+        { subject: "ai-agents", state: "completed", qualified: 2 },
+        { subject: "local-llms", state: "completed", qualified: 1 },
+      ],
+      contract: CONTRACT,
+    });
+    expect(r.details).toMatchObject({ duplicateSummary: false, verdict: "drop", settled: true });
+  });
+});
