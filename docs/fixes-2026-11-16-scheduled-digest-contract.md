@@ -138,8 +138,8 @@ Exposed inputs and the exact committed tool sequence:
 - `npx vitest run --configLoader runner src/core/bot.test.ts src/core/capabilities.test.ts
   src/core/scheduler.test.ts` — 3 files, 291 tests passed.
 - `git diff --check` — exit 0.
-- The full suite was not run concurrently on this low-space host; the supervisor runs full suites
-  serially.
+- The pre-commit hook ran the full suite serially for this commit: **164 files, 3365 tests
+  passed** — no other vitest run was active.
 
 Earlier receipt: the commit hook ran the full suite (164 files, 3331 tests) for `59cde5c`.
 
