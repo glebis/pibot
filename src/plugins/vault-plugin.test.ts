@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI, InlineExtension, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { vaultPlugin } from "./vault-plugin.js";
@@ -9,7 +10,7 @@ function factoryOf(ext: InlineExtension): (pi: ExtensionAPI) => void {
   return typeof ext === "function" ? ext : ext.factory;
 }
 
-type CapturedTool = ToolDefinition & { execute: (...args: unknown[]) => Promise<{ content: Array<{ text: string }>; details: { ok?: boolean } }> };
+type CapturedTool = ToolDefinition & { execute: (...args: unknown[]) => Promise<{ content: Array<{ text: string }>; details: Record<string, unknown> }> };
 
 function captureTools(): { pi: ExtensionAPI; tools: Map<string, CapturedTool> } {
   const tools = new Map<string, CapturedTool>();
@@ -20,6 +21,27 @@ function captureTools(): { pi: ExtensionAPI; tools: Map<string, CapturedTool> } 
   } as unknown as ExtensionAPI;
   return { pi, tools };
 }
+
+const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+
+const DAILY_TEMPLATE = [
+  "---",
+  "date: 2026-11-14",
+  "tags:",
+  "  - daily",
+  "---",
+  "",
+  "# 2026-11-14",
+  "",
+  "## Log",
+  "",
+  "- 08:00 existing entry",
+  "",
+  "## Projects",
+  "",
+  "- untouched project note",
+  "",
+].join("\n");
 
 describe("vault plugin", () => {
   let vaultDir: string;
@@ -82,48 +104,81 @@ describe("vault plugin", () => {
     expect(JSON.parse(result.content[0].text)).toMatchObject({ complete: false, skipped: 1, matches: [] });
   });
 
-  it("registers vault_read and vault_write", () => {
+  it("registers read, stat, write and section-append tools", () => {
     const { pi, tools } = captureTools();
     factoryOf(vaultPlugin({ vaultDir }))(pi);
-    expect(tools.has("vault_read")).toBe(true);
-    expect(tools.has("vault_write")).toBe(true);
+    expect([...tools.keys()].sort()).toEqual(["vault_log_append", "vault_read", "vault_search", "vault_stat", "vault_write"]);
   });
 
-  it("vault_write creates parent dirs and writes inside the vault", async () => {
+  it("vault_write creates parent dirs and writes a new note", async () => {
     const { pi, tools } = captureTools();
     factoryOf(vaultPlugin({ vaultDir }))(pi);
     const res = await tools.get("vault_write")!.execute("t1", { path: "Sources/20260901-knowledge-graph-creator.md", content: "---\nsource: x\n---\n# Title" });
     expect(res.details.ok).toBe(true);
+    expect(res.details.created).toBe(true);
     const written = path.join(vaultDir, "Sources/20260901-knowledge-graph-creator.md");
     expect(fs.readFileSync(written, "utf8")).toContain("# Title");
     expect(res.content[0].text).toContain("Sources/20260901-knowledge-graph-creator.md");
   });
 
-  it("vault_write overwrites an existing file", async () => {
+  it("refuses to overwrite an existing note without an explicit replacement", async () => {
     const { pi, tools } = captureTools();
     factoryOf(vaultPlugin({ vaultDir }))(pi);
     fs.mkdirSync(path.join(vaultDir, "Daily"), { recursive: true });
-    fs.writeFileSync(path.join(vaultDir, "Daily/20260901.md"), "old");
+    fs.writeFileSync(path.join(vaultDir, "Daily/20260901.md"), DAILY_TEMPLATE);
     const res = await tools.get("vault_write")!.execute("t1", { path: "Daily/20260901.md", content: "new" });
-    expect(res.details.ok).toBe(true);
-    expect(fs.readFileSync(path.join(vaultDir, "Daily/20260901.md"), "utf8")).toBe("new");
+    expect(res.details.ok).toBe(false);
+    expect(res.content[0].text).toContain("vault_log_append");
+    expect(fs.readFileSync(path.join(vaultDir, "Daily/20260901.md"), "utf8")).toBe(DAILY_TEMPLATE);
   });
 
-  it("vault_read returns file content", async () => {
+  it("replaces an existing note only with replace:true and the matching sha256", async () => {
+    const { pi, tools } = captureTools();
+    factoryOf(vaultPlugin({ vaultDir }))(pi);
+    const file = path.join(vaultDir, "Daily/20260901.md");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, DAILY_TEMPLATE);
+    const noHash = await tools.get("vault_write")!.execute("t1", { path: "Daily/20260901.md", content: "new", replace: true });
+    expect(noHash.details.ok).toBe(false);
+    const stale = await tools.get("vault_write")!.execute("t1", { path: "Daily/20260901.md", content: "new", replace: true, expectedSha256: hash("something else") });
+    expect(stale.details.ok).toBe(false);
+    expect(stale.content[0].text).toContain("version conflict");
+    expect(fs.readFileSync(file, "utf8")).toBe(DAILY_TEMPLATE);
+    const ok = await tools.get("vault_write")!.execute("t1", { path: "Daily/20260901.md", content: "new", replace: true, expectedSha256: hash(DAILY_TEMPLATE) });
+    expect(ok.details.ok).toBe(true);
+    expect(ok.details.replaced).toBe(true);
+    expect(fs.readFileSync(file, "utf8")).toBe("new");
+  });
+
+  it("vault_read returns file content with a hash only for a complete view", async () => {
     const { pi, tools } = captureTools();
     factoryOf(vaultPlugin({ vaultDir }))(pi);
     fs.writeFileSync(path.join(vaultDir, "note.md"), "hello vault");
     const res = await tools.get("vault_read")!.execute("t1", { path: "note.md" });
     expect(res.details.ok).toBe(true);
     expect(res.content[0].text).toContain("hello vault");
+    expect(res.details.sha256).toBe(hash("hello vault"));
+    expect(res.details.truncated).toBe(false);
   });
 
-  it("refuses traversal outside the vault", async () => {
+  it("does not hand out a hash for a truncated read", async () => {
     const { pi, tools } = captureTools();
     factoryOf(vaultPlugin({ vaultDir }))(pi);
-    for (const tool of ["vault_read", "vault_write"]) {
-      const res = await tools.get(tool)!.execute("t1", { path: "../outside/secret.md", content: "x" });
-      expect(res.details.ok).toBe(false);
+    fs.writeFileSync(path.join(vaultDir, "long.md"), `# Long\n\n${"x".repeat(25_000)}`);
+    const read = await tools.get("vault_read")!.execute("t1", { path: "long.md" });
+    expect(read.details.truncated).toBe(true);
+    expect(read.details.sha256).toBeUndefined();
+    expect(read.content[0].text).toContain("[truncated");
+    const stat = await tools.get("vault_stat")!.execute("t1", { path: "long.md" });
+    expect(JSON.parse(stat.content[0].text).sha256).toBe(hash(fs.readFileSync(path.join(vaultDir, "long.md"), "utf8")));
+  });
+
+  it("refuses traversal outside the vault for every path tool", async () => {
+    const { pi, tools } = captureTools();
+    factoryOf(vaultPlugin({ vaultDir }))(pi);
+    for (const tool of ["vault_read", "vault_stat", "vault_write", "vault_log_append"]) {
+      const res = await tools.get(tool)!.execute("t1", { path: "../outside/secret.md", content: "x", entry: "x" });
+      expect(res.details.ok, tool).toBe(false);
       expect(res.content[0].text).toContain("refused");
     }
   });
@@ -138,17 +193,17 @@ describe("vault plugin", () => {
     }
   });
 
-  it("refuses symlink escapes", async () => {
+  it("refuses symlink escapes for read, write, stat and append", async () => {
     const { pi, tools } = captureTools();
     factoryOf(vaultPlugin({ vaultDir }))(pi);
     const target = path.join(outsideDir, "escape.md");
     fs.writeFileSync(target, "outside");
     const link = path.join(vaultDir, "escape-link.md");
     fs.symlinkSync(target, link);
-    const read = await tools.get("vault_read")!.execute("t1", { path: "escape-link.md" });
-    expect(read.details.ok).toBe(false);
-    const write = await tools.get("vault_write")!.execute("t1", { path: "escape-link.md", content: "x" });
-    expect(write.details.ok).toBe(false);
+    expect((await tools.get("vault_read")!.execute("t1", { path: "escape-link.md" })).details.ok).toBe(false);
+    expect((await tools.get("vault_stat")!.execute("t1", { path: "escape-link.md" })).details.ok).toBe(false);
+    expect((await tools.get("vault_write")!.execute("t1", { path: "escape-link.md", content: "x" })).details.ok).toBe(false);
+    expect((await tools.get("vault_log_append")!.execute("t1", { path: "escape-link.md", entry: "x" })).details.ok).toBe(false);
     expect(fs.readFileSync(target, "utf8")).toBe("outside");
   });
 
@@ -183,5 +238,265 @@ describe("vault plugin", () => {
     factoryOf(vaultPlugin({ vaultDir: path.join(vaultDir, "does-not-exist") }))(pi);
     const res = await tools.get("vault_write")!.execute("t1", { path: "note.md", content: "x" });
     expect(res.details.ok).toBe(false);
+  });
+
+  it("appends one section entry and preserves every unrelated byte", async () => {
+    const { pi, tools } = captureTools();
+    factoryOf(vaultPlugin({ vaultDir }))(pi);
+    const file = path.join(vaultDir, "Daily/20261114.md");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, DAILY_TEMPLATE);
+    const res = await tools.get("vault_log_append")!.execute("t1", { path: "Daily/20261114.md", entry: "- 08:30 new entry" });
+    expect(res.details.ok).toBe(true);
+    expect(res.details.appended).toBe(true);
+    const expected = DAILY_TEMPLATE.replace("- 08:00 existing entry\n", "- 08:00 existing entry\n- 08:30 new entry\n");
+    expect(fs.readFileSync(file, "utf8")).toBe(expected);
+  });
+
+  it("skips an identical entry without touching the file", async () => {
+    const { pi, tools } = captureTools();
+    factoryOf(vaultPlugin({ vaultDir }))(pi);
+    const file = path.join(vaultDir, "Daily/20261114.md");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, DAILY_TEMPLATE);
+    const before = fs.statSync(file).mtimeMs;
+    const first = await tools.get("vault_log_append")!.execute("t1", { path: "Daily/20261114.md", entry: "- 08:30 new entry" });
+    expect(first.details.duplicate).toBe(false);
+    const snapshot = fs.readFileSync(file, "utf8");
+    const second = await tools.get("vault_log_append")!.execute("t1", { path: "Daily/20261114.md", entry: "- 08:30 new entry" });
+    expect(second.details.ok).toBe(true);
+    expect(second.details.duplicate).toBe(true);
+    expect(fs.readFileSync(file, "utf8")).toBe(snapshot);
+    expect(fs.statSync(file).mtimeMs).toBeGreaterThanOrEqual(before);
+  });
+
+  it("serializes concurrent in-process appends without losing either entry", async () => {
+    const { pi, tools } = captureTools();
+    factoryOf(vaultPlugin({ vaultDir }))(pi);
+    const file = path.join(vaultDir, "Daily/20261114.md");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, DAILY_TEMPLATE);
+    const results = await Promise.all([
+      tools.get("vault_log_append")!.execute("a", { path: "Daily/20261114.md", entry: "- 09:00 first" }),
+      tools.get("vault_log_append")!.execute("b", { path: "Daily/20261114.md", entry: "- 09:01 second" }),
+      tools.get("vault_log_append")!.execute("c", { path: "Daily/20261114.md", entry: "- 09:02 third" }),
+    ]);
+    expect(results.every((result) => result.details.ok)).toBe(true);
+    const text = fs.readFileSync(file, "utf8");
+    for (const entry of ["- 09:00 first", "- 09:01 second", "- 09:02 third"]) expect(text).toContain(entry);
+    expect(text.startsWith("---\ndate: 2026-11-14")).toBe(true);
+    expect(text).toContain("## Projects\n\n- untouched project note\n");
+  });
+
+  it("refuses a stale concurrent writer instead of overwriting the winner", async () => {
+    const { pi, tools } = captureTools();
+    factoryOf(vaultPlugin({ vaultDir }))(pi);
+    const file = path.join(vaultDir, "Daily/20261114.md");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, DAILY_TEMPLATE);
+    const version = hash(DAILY_TEMPLATE);
+    const results = await Promise.all([
+      tools.get("vault_log_append")!.execute("a", { path: "Daily/20261114.md", entry: "- 09:00 winner", expectedSha256: version }),
+      tools.get("vault_log_append")!.execute("b", { path: "Daily/20261114.md", entry: "- 09:01 loser", expectedSha256: version }),
+    ]);
+    expect(results.filter((result) => result.details.ok)).toHaveLength(1);
+    const refused = results.find((result) => !result.details.ok)!;
+    expect(refused.content[0].text).toContain("version conflict");
+    const text = fs.readFileSync(file, "utf8");
+    expect(text).toContain("- 09:00 winner");
+    expect(text).not.toContain("- 09:01 loser");
+  });
+
+  it("refuses to rewrite a file it cannot read completely", async () => {
+    const { pi, tools } = captureTools();
+    factoryOf(vaultPlugin({ vaultDir, maxBytes: 80 }))(pi);
+    const file = path.join(vaultDir, "Daily/20261114.md");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const oversized = `${DAILY_TEMPLATE}\n${"padding ".repeat(40)}`;
+    fs.writeFileSync(file, oversized);
+    const res = await tools.get("vault_log_append")!.execute("t1", { path: "Daily/20261114.md", entry: "- 09:00 new" });
+    expect(res.details.ok).toBe(false);
+    expect(res.content[0].text).toContain("complete read caps");
+    expect(fs.readFileSync(file, "utf8")).toBe(oversized);
+  });
+
+  it("refuses a missing section rather than inventing one", async () => {
+    const { pi, tools } = captureTools();
+    factoryOf(vaultPlugin({ vaultDir }))(pi);
+    const file = path.join(vaultDir, "Daily/20261114.md");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, DAILY_TEMPLATE);
+    const res = await tools.get("vault_log_append")!.execute("t1", { path: "Daily/20261114.md", entry: "- 09:00 new", section: "Journal" });
+    expect(res.details.ok).toBe(false);
+    expect(res.content[0].text).toContain('section "Journal" not found');
+    expect(res.content[0].text).toContain("Log");
+    expect(fs.readFileSync(file, "utf8")).toBe(DAILY_TEMPLATE);
+  });
+
+  it("creates a note with the section when appending to a missing path", async () => {
+    const { pi, tools } = captureTools();
+    factoryOf(vaultPlugin({ vaultDir }))(pi);
+    const res = await tools.get("vault_log_append")!.execute("t1", { path: "Daily/20261115.md", entry: "- 07:00 first" });
+    expect(res.details.ok).toBe(true);
+    expect(res.details.created).toBe(true);
+    expect(fs.readFileSync(path.join(vaultDir, "Daily/20261115.md"), "utf8")).toBe("## Log\n\n- 07:00 first\n");
+  });
+
+  it("refuses an append whose merged result would exceed the byte cap", async () => {
+    const { pi, tools } = captureTools();
+    factoryOf(vaultPlugin({ vaultDir, maxBytes: 100 }))(pi);
+    const file = path.join(vaultDir, "Daily/20261114.md");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const note = `## Log\n\n- ${"x".repeat(77)}\n`;
+    expect(Buffer.byteLength(note, "utf8")).toBe(88);
+    fs.writeFileSync(file, note);
+    const entry = `- ${"y".repeat(28)}`;
+    expect(Buffer.byteLength(entry, "utf8")).toBe(30);
+    const res = await tools.get("vault_log_append")!.execute("t1", { path: "Daily/20261114.md", entry });
+    expect(res.details.ok).toBe(false);
+    expect(res.content[0].text).toContain("exceeds the 100-byte cap");
+    expect(fs.readFileSync(file, "utf8")).toBe(note);
+    const read = await tools.get("vault_read")!.execute("t1", { path: "Daily/20261114.md" });
+    expect(read.details.ok).toBe(true);
+  });
+
+  it("allows an append exactly at the cap and refuses the next byte", async () => {
+    const note = `## Log\n\n- ${"x".repeat(77)}\n`;
+    const file = path.join(vaultDir, "Daily/20261114.md");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, note);
+    const first = captureTools();
+    factoryOf(vaultPlugin({ vaultDir, maxBytes: 119 }))(first.pi);
+    const appended = await first.tools.get("vault_log_append")!.execute("t1", { path: "Daily/20261114.md", entry: `- ${"y".repeat(28)}` });
+    expect(appended.details.ok).toBe(true);
+    expect(fs.statSync(file).size).toBe(119);
+    const snapshot = fs.readFileSync(file, "utf8");
+    const second = await first.tools.get("vault_log_append")!.execute("t2", { path: "Daily/20261114.md", entry: "- z" });
+    expect(second.details.ok).toBe(false);
+    expect(fs.readFileSync(file, "utf8")).toBe(snapshot);
+  });
+
+  it("counts UTF-8 bytes, not characters, at the cap boundary", async () => {
+    const note = "## Log\n\n- a\n";
+    const entry = "é".repeat(10);
+    const file = path.join(vaultDir, "Daily/20261114.md");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, note);
+    const tooSmall = captureTools();
+    factoryOf(vaultPlugin({ vaultDir, maxBytes: 32 }))(tooSmall.pi);
+    const refused = await tooSmall.tools.get("vault_log_append")!.execute("t1", { path: "Daily/20261114.md", entry });
+    expect(refused.details.ok).toBe(false);
+    expect(fs.readFileSync(file, "utf8")).toBe(note);
+
+    const exact = captureTools();
+    factoryOf(vaultPlugin({ vaultDir, maxBytes: 33 }))(exact.pi);
+    const allowed = await exact.tools.get("vault_log_append")!.execute("t1", { path: "Daily/20261114.md", entry });
+    expect(allowed.details.ok).toBe(true);
+    expect(Buffer.byteLength(fs.readFileSync(file, "utf8"), "utf8")).toBe(33);
+    expect(fs.readFileSync(file, "utf8").length).toBeLessThan(33);
+  });
+
+  it("refuses a new note whose heading overhead exceeds the cap", async () => {
+    const { pi, tools } = captureTools();
+    factoryOf(vaultPlugin({ vaultDir, maxBytes: 10 }))(pi);
+    const res = await tools.get("vault_log_append")!.execute("t1", { path: "Daily/20261115.md", entry: "123456789" });
+    expect(res.details.ok).toBe(false);
+    expect(res.content[0].text).toContain("including the heading");
+    expect(fs.existsSync(path.join(vaultDir, "Daily/20261115.md"))).toBe(false);
+  });
+
+  it("ignores headings inside fenced code and appends to the real section", async () => {
+    const { pi, tools } = captureTools();
+    factoryOf(vaultPlugin({ vaultDir }))(pi);
+    const file = path.join(vaultDir, "Daily/20261114.md");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const note = [
+      "## Notes",
+      "",
+      "```md",
+      "## Log",
+      "example only",
+      "```",
+      "",
+      "## Log",
+      "",
+      "- real entry",
+      "",
+    ].join("\n");
+    fs.writeFileSync(file, note);
+    const res = await tools.get("vault_log_append")!.execute("t1", { path: "Daily/20261114.md", entry: "- 09:30 after fence" });
+    expect(res.details.ok).toBe(true);
+    const text = fs.readFileSync(file, "utf8");
+    expect(text).toBe(note.replace("- real entry\n", "- real entry\n- 09:30 after fence\n"));
+    expect(text).toContain("```md\n## Log\nexample only\n```");
+    expect(text.indexOf("- 09:30 after fence")).toBeGreaterThan(text.lastIndexOf("## Log"));
+  });
+
+  it("ignores tilde fences and longer outer fences wrapping an example fence", async () => {
+    const { pi, tools } = captureTools();
+    factoryOf(vaultPlugin({ vaultDir }))(pi);
+    const file = path.join(vaultDir, "Daily/20261114.md");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const note = [
+      "#### Examples",
+      "",
+      "~~~~markdown",
+      "```md",
+      "## Log",
+      "```",
+      "~~~~",
+      "",
+      "## Log",
+      "",
+      "- real",
+      "",
+    ].join("\n");
+    fs.writeFileSync(file, note);
+    const res = await tools.get("vault_log_append")!.execute("t1", { path: "Daily/20261114.md", entry: "- after example" });
+    expect(res.details.ok).toBe(true);
+    expect(fs.readFileSync(file, "utf8")).toBe(note.replace("- real\n", "- real\n- after example\n"));
+  });
+
+  it("refuses ambiguous duplicate real headings instead of editing one", async () => {
+    const { pi, tools } = captureTools();
+    factoryOf(vaultPlugin({ vaultDir }))(pi);
+    const file = path.join(vaultDir, "Daily/20261114.md");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const note = "## Log\n\n- one\n\n## Notes\n\n## Log\n\n- two\n";
+    fs.writeFileSync(file, note);
+    const res = await tools.get("vault_log_append")!.execute("t1", { path: "Daily/20261114.md", entry: "- 09:00 new" });
+    expect(res.details.ok).toBe(false);
+    expect(res.content[0].text).toContain("ambiguous");
+    expect(res.content[0].text).toContain("lines 1, 7");
+    expect(fs.readFileSync(file, "utf8")).toBe(note);
+  });
+
+  it("preserves CRLF line endings when appending outside a fenced example", async () => {
+    const { pi, tools } = captureTools();
+    factoryOf(vaultPlugin({ vaultDir }))(pi);
+    const file = path.join(vaultDir, "Daily/20261114.md");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const note = "## Notes\r\n\r\n```md\r\n## Log\r\n```\r\n\r\n## Log\r\n\r\n- a\r\n";
+    fs.writeFileSync(file, note);
+    const res = await tools.get("vault_log_append")!.execute("t1", { path: "Daily/20261114.md", entry: "- b" });
+    expect(res.details.ok).toBe(true);
+    expect(fs.readFileSync(file, "utf8")).toBe("## Notes\r\n\r\n```md\r\n## Log\r\n```\r\n\r\n## Log\r\n\r\n- a\r\n- b\r\n");
+  });
+
+  it.skipIf(typeof process.getuid === "function" && process.getuid() === 0)("leaves the prior file intact when persistence fails", async () => {
+    const { pi, tools } = captureTools();
+    factoryOf(vaultPlugin({ vaultDir }))(pi);
+    const dir = path.join(vaultDir, "Daily");
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, "20261114.md");
+    fs.writeFileSync(file, DAILY_TEMPLATE);
+    fs.chmodSync(dir, 0o500);
+    try {
+      const res = await tools.get("vault_log_append")!.execute("t1", { path: "Daily/20261114.md", entry: "- 09:00 new" });
+      expect(res.details.ok).toBe(false);
+    } finally {
+      fs.chmodSync(dir, 0o700);
+    }
+    expect(fs.readFileSync(file, "utf8")).toBe(DAILY_TEMPLATE);
   });
 });

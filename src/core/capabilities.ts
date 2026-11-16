@@ -244,8 +244,8 @@ export const CAPABILITY_REGISTRY: readonly CapabilityDefinition[] = [
     create: (ctx) => knowledgePlugin({ sharedFile: path.join(ctx.vaultDir, "pibot", "SHARED-FINDINGS.md"), agentId: ctx.agent.id }),
   },
   {
-    id: "vault-file", defaultEnabled: false, tools: ["vault_search", "vault_read", "vault_write"],
-    prompt: "Use vault_search to discover filenames and note content before guessing paths or asking the owner for title hints. Search reads live files; incomplete coverage is not evidence of absence, so narrow the search scope. vault_read and vault_write read and write files strictly inside the owner's Obsidian vault — the ground truth for personal context. Read freely; write only with owner intent or when following an established vault convention (e.g. Sources/ and Daily notes — match the existing note format exactly). Resolved paths must stay inside the vault; nothing outside it is accessible.",
+    id: "vault-file", defaultEnabled: false, tools: ["vault_search", "vault_read", "vault_stat", "vault_write", "vault_log_append"],
+    prompt: "Use vault_search to discover filenames and note content before guessing paths or asking the owner for title hints. Search reads live files; incomplete coverage is not evidence of absence, so narrow the search scope. vault_read reads files strictly inside the owner's Obsidian vault — the ground truth for personal context. vault_stat reports size, mtime and sha256 without returning content. Read freely; write only with owner intent or when following an established vault convention (e.g. Sources/ and Daily notes — match the existing note format exactly). For routine additions to an existing note (e.g. a Daily log line) use vault_log_append: it edits only the named section, skips duplicate entries, refuses a stale version, and never rewrites a file it could not read completely. vault_write creates a new note or deliberately replaces an existing one; replacement requires replace:true plus the expectedSha256 from vault_stat (a truncated vault_read has no hash and must never become a full replacement). A matching hash only proves the file has not changed since you read it; it is not authorization to write. Resolved paths must stay inside the vault; nothing outside it is accessible.",
     available: (ctx) => fs.existsSync(ctx.vaultDir),
     create: (ctx) => vaultPlugin({ vaultDir: ctx.vaultDir }),
   },
@@ -294,8 +294,8 @@ export const CAPABILITY_REGISTRY: readonly CapabilityDefinition[] = [
     create: (ctx) => delegatePlugin({ allowed: installedDelegateClis(), cwd: ctx.workspace, agentId: ctx.agent.id, envPassthrough: ctx.agent.manifest.envPassthrough }),
   },
   {
-    id: "exec", defaultEnabled: false, tools: ["exec_run"],
-    prompt: "exec_run runs commands from this agent's vetted exec allowlist: pass argv (array of strings, command first). NO shell — no pipes, redirections or substitutions; binaries are resolved and pinned, denied arguments (e.g. yt-dlp --exec, osascript -e) are refused, output is truncated and runs are time-capped. Use it for the vetted tooling (yt-dlp, whisperkit-cli, the youtube-transcript skill script, afplay, osascript wrappers); anything else is refused.",
+    id: "exec", defaultEnabled: false, tools: ["exec_run", "publication_preflight"],
+    prompt: "exec_run runs commands from this agent's vetted exec allowlist: pass argv (array of strings, command first). NO shell — no pipes, redirections or substitutions; binaries are resolved and pinned, denied arguments (e.g. yt-dlp --exec, osascript -e) are refused, output is truncated and runs are time-capped. Use it for the vetted tooling (yt-dlp, whisperkit-cli, the youtube-transcript skill script, afplay, osascript wrappers); anything else is refused. Before promising or dispatching a native-video publication, call publication_preflight: it reads this agent's REAL allowlist and returns one precise blocker when upload is not available. Downloaded media and chat delivery are not publication; a missing upload capability is a local permission boundary, not a reason to request desktop-wide access.",
     create: (ctx) => execPlugin({ workspace: ctx.workspace, agentDir: ctx.agent.dir, envPassthrough: ctx.agent.manifest.envPassthrough }),
   },
   {

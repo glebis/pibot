@@ -83,8 +83,8 @@ describe("capability registry", () => {
     const expected = new Map<string, string[]>([
       ["agent-comms", ["agent_message", "agent_ask", "agent_list", "handoff"]],
       ["knowledge", ["knowledge_share", "knowledge_read"]],
-      ["vault-file", ["vault_search", "vault_read", "vault_write"]],
-      ["exec", ["exec_run"]],
+      ["vault-file", ["vault_search", "vault_read", "vault_stat", "vault_write", "vault_log_append"]],
+      ["exec", ["exec_run", "publication_preflight"]],
       ["attend", ["attend_enqueue", "attend_list", "attend_mark"]],
       ["telegram-responder", ["inbox_pending", "followups_open", "draft_reply"]],
       ["delegate", ["delegate_cli"]],
@@ -95,6 +95,18 @@ describe("capability registry", () => {
       expect(definition?.prompt).toBeTruthy();
       expect(definition?.create).toBeTypeOf("function");
     }
+  });
+
+  it("keeps the vault write-authorization contract alongside the append/replacement mechanics", () => {
+    const definition = CAPABILITY_REGISTRY.find((item) => item.id === "vault-file");
+    const prompt = definition?.prompt ?? "";
+    expect(prompt).toContain("Read freely; write only with owner intent or when following an established vault convention");
+    expect(prompt).toContain("match the existing note format exactly");
+    expect(prompt).toContain("vault_log_append");
+    expect(prompt).toContain("vault_stat");
+    expect(prompt).toContain("replacement requires replace:true plus the expectedSha256");
+    expect(prompt).toContain("A matching hash only proves the file has not changed since you read it; it is not authorization to write");
+    expect(prompt).toContain("truncated vault_read has no hash");
   });
 
   it("keeps speech opt-in and exposes separate generate and send tools only when Telegram speech is available", () => {
