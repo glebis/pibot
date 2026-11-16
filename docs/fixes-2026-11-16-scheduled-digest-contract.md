@@ -210,8 +210,8 @@ Exposed inputs and the exact committed tool sequence:
   src/plugins/digest-plugin.test.ts src/plugins/scheduler-plugin.test.ts src/core/scheduler.test.ts
   src/core/bot.test.ts` — 5 files, 409 tests passed.
 - `git diff --check` — exit 0.
-- Focused tests only; the supervisor runs the full suite later. No second vitest process was
-  started while this ran.
+- Focused tests only upstream; the pre-commit hook then ran the full suite serially for `3496dee`:
+  **164 files, 3407 tests passed**. No other vitest run was active.
 
 Earlier receipt (review follow-up 1): the commit hook ran the full suite (164 files, 3365 tests)
 for `14394f9`; 164 files / 3331 tests for `59cde5c`.
