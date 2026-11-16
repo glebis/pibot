@@ -3555,6 +3555,53 @@ describe("task content readback (bd pibot-cida)", () => {
   });
 });
 
+// bd pibot-cida: execution evidence comes from THIS attempt's transcript, so a prior turn's
+// tool calls never stand in for the current run, and a tool-less task lane is a precise blocker.
+describe("task execution receipt (bd pibot-cida)", () => {
+  let t: ReturnType<typeof makeBot>;
+  const run = (extra: Record<string, unknown> = {}) =>
+    ({ agentId: "assistant", chatKey: "mock:42", taskId: "tkx", title: "sweep", instructions: "run the sweep", attempt: 1, resumed: false, signal: new AbortController().signal, ...extra }) as never;
+
+  beforeEach(() => { t = makeBot(); });
+  afterEach(() => { fs.rmSync(t.dir, { recursive: true, force: true }); });
+
+  it("returns a host-observed receipt for the tool calls this attempt made", async () => {
+    const session = await t.agents.getOrCreateSession("assistant", "x", {} as never, t.scheduler);
+    const messages = (session as unknown as { agent: { state: { messages: unknown[] } } }).agent.state.messages;
+    messages.push({ role: "assistant", content: [{ type: "toolCall", name: "old_tool" }], stopReason: "toolUse", timestamp: 1 });
+    t.promptSpy.mockImplementationOnce(async () => {
+      messages.push({ role: "assistant", content: [{ type: "toolCall", name: "web_search" }, { type: "toolCall", name: "fetch_page" }], stopReason: "toolUse", timestamp: 2 });
+      messages.push({ role: "assistant", content: [{ type: "text", text: "Searched A and B; nothing qualified." }], stopReason: "stop", timestamp: 3 });
+    });
+    const result = await t.bot.runLedgerTask(run({ executionRequired: true }));
+    expect(result).toMatchObject({ execution: { toolCalls: 2, tools: ["web_search", "fetch_page"], evidence: "session_transcript" } });
+  });
+
+  it("reports zero tool calls when the current attempt only accepted the work", async () => {
+    const session = await t.agents.getOrCreateSession("assistant", "x", {} as never, t.scheduler);
+    const messages = (session as unknown as { agent: { state: { messages: unknown[] } } }).agent.state.messages;
+    messages.push({ role: "assistant", content: [{ type: "toolCall", name: "old_tool" }], stopReason: "toolUse", timestamp: 1 });
+    t.promptSpy.mockImplementationOnce(async () => {
+      messages.push({ role: "assistant", content: [{ type: "text", text: "Worker is on it — will report when they land." }], stopReason: "stop", timestamp: 2 });
+    });
+    const result = await t.bot.runLedgerTask(run({ executionRequired: true }));
+    expect(result).toMatchObject({ execution: { toolCalls: 0, tools: [], evidence: "session_transcript" } });
+  });
+
+  it("blocks up front when the task session exposes no tools", async () => {
+    (t.agents.getOrCreateSession as ReturnType<typeof vi.fn>).mockResolvedValue({
+      agent: { state: { messages: [] } },
+      prompt: vi.fn(async () => {}),
+      subscribe: vi.fn(() => () => {}),
+      getActiveToolNames: vi.fn(() => [] as string[]),
+      setActiveToolsByName: vi.fn(),
+      isStreaming: false,
+      abort: vi.fn(async () => {}),
+    } as unknown as AgentSession);
+    await expect(t.bot.runLedgerTask(run({ executionRequired: true }))).rejects.toThrow(/requires tool execution.*no tools enabled/);
+  });
+});
+
 // ─── transcription exec guard wiring into the background run (bd pibot-0xpf.4 review) ───
 
 describe("background task transcription guard wiring (bd pibot-0xpf.4)", () => {

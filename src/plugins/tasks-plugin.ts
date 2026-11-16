@@ -72,6 +72,7 @@ function line(t: LedgerEntry): string {
     t.linearRef ? `ref: ${t.linearRef}` : "",
     t.decisions?.length ? `decisions: ${t.decisions.map((d) => `${d.action.slice(0, 60)}=${d.outcome}:${d.choice.slice(0, 30)}`).join(", ")}` : "",
     t.artifact ? `artifact: ${t.artifact.path.slice(0, 120)} (${t.artifact.bytes}B readback, ${t.artifact.verification}${t.artifact.reconstructed ? ", reconstructed" : ""})` : "",
+    t.execution ? `execution: ${t.execution.toolCalls} tool call(s)${t.execution.tools.length ? ` (${t.execution.tools.slice(0, 6).join(", ")})` : ""}` : "",
   ].filter(Boolean).join(" • ");
   return `${t.id} [${t.status}] "${t.title}" (started ${fmtWhen(t.createdAt)})${tail}${canon ? `\n    ${canon}` : ""}`;
 }
@@ -103,6 +104,7 @@ export function tasksPlugin(deps: TasksPluginDeps): InlineExtension {
           expectedIdProtocol: Type.Optional(Type.String({ description: 'Set ONLY when the expected message-id namespace is known ("bot_api" | "mtproto"); completion then requires the receipt to name it.' })),
           lane: Type.Optional(Type.String({ description: "'dev' (pibot source work) or 'cross-agent' (owner-facing content/tooling) — keeps the two lanes separate in records" })),
           acceptanceCriteria: Type.Optional(Type.String({ description: "Verifiable criteria the task must satisfy (what 'done' means in checkable words)" })),
+          executionRequired: Type.Optional(Type.Boolean({ description: "Set for research/tooling whose deliverable only exists if the run actually used its tools (sweeps, scrapes, file work). Completion then requires a host-observed tool call in this attempt: an acceptance ('worker is on it'), a delegation notice, or a tool-less run records partial, never done. A genuine empty search that ran its tools still completes. Leave unset for ordinary text-only tasks." })),
           expectedContent: Type.Optional(Type.String({ description: "Set when the deliverable is a specific addition to a file: the EXACT text that must end up in outputLocation. The task cannot complete as done unless the file is read back after the write and contains this text — a run that reports success without writing stays partial." })),
           outputLocation: Type.Optional(Type.String({ description: "Where artifacts live on disk (absolute paths, comma-separated if many)" })),
           inputLocations: Type.Optional(Type.String({ description: "Absolute paths of private source files this task still needs (comma-separated). Recorded so retention cleanup can protect pending-task inputs, and status reports any that went missing. Use for downloaded audio/video or other non-reproducible inputs." })),
@@ -157,6 +159,8 @@ export function tasksPlugin(deps: TasksPluginDeps): InlineExtension {
             const canon = {
               ...(params.lane === "dev" ? { lane: "dev" as const } : params.lane === "cross-agent" ? { lane: "cross-agent" as const } : {}),
               ...(params.acceptanceCriteria ? { acceptanceCriteria: params.acceptanceCriteria.slice(0, 500) } : {}),
+              // Execution contract (bd pibot-cida): done requires host-observed tool work.
+              ...(params.executionRequired ? { executionRequired: true } : {}),
               // The exact addition the artifact must contain, checked against a post-write readback
               // (bd pibot-cida): "Task done" plus "Not saved" must never record as done.
               ...(params.expectedContent ? { expectedContent: params.expectedContent.slice(0, 1000) } : {}),
@@ -215,6 +219,9 @@ export function tasksPlugin(deps: TasksPluginDeps): InlineExtension {
           const artifact = t.artifact
             ? `\n\nArtifact: ${t.artifact.path} (${t.artifact.bytes} bytes, ${t.artifact.evidence}, ${t.artifact.verification}${t.artifact.reconstructed ? ", reconstructed — not byte-exact" : ""})`
             : "";
+          const execution = t.execution
+            ? `\n\nExecution (host-observed): ${t.execution.toolCalls} tool call(s)${t.execution.tools.length ? ` — ${t.execution.tools.join(", ")}` : ""}`
+            : "";
           const decision = t.decisions?.length
             ? `\n\nOwner decisions: ${t.decisions.map((d) => `${d.action} = "${d.choice}" [${d.outcome}] (source ${d.source} ${d.qid}, executor ${d.executor})`).join("; ")}`
             : "";
@@ -222,7 +229,7 @@ export function tasksPlugin(deps: TasksPluginDeps): InlineExtension {
           const inputWarning = missing.length
             ? `\n\n⚠ Inputs missing from disk: ${missing.join(", ")} — reacquire or replace them before resuming; this record no longer presents them as available.`
             : "";
-          return text(`${line(t)}; attempts ${t.attempts}${body}${receipt}${usableReceipt}${evidence}${artifact}${decision}${inputWarning}`, { status: t.status });
+          return text(`${line(t)}; attempts ${t.attempts}${body}${receipt}${usableReceipt}${evidence}${artifact}${execution}${decision}${inputWarning}`, { status: t.status });
         },
       });
       pi.registerTool({
