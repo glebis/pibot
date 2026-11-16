@@ -73,6 +73,75 @@ and what is **not activated / not live-verified**.
   then the submit path can still bypass the guard. No live manifest, allowlist, agent, or browser
   profile was changed. Activation stays pending owner authorization.
 
+### Review extension — publishing scope (15 Nov, Morphicons)
+
+New evidence: owner limited the Morphicons operation to Threads (581902/581903), a stale child
+still reported both platforms approved/queued (581904), and a later X post went out (581908).
+Platform state and submit timing are unverified; Winamp (581969) later explicitly authorized both.
+
+Audit of the original ledgers found these real gaps, all fixed in this branch:
+
+1. **No destination-set scope.** Identity was one platform/account, so "both platforms" was two
+   unrelated rows and a newer Threads-only restriction could not revoke the pending X row.
+   `recordApproval` now binds canonical source + exact content/media version + destination set
+   with a monotonic `sequence`; a newer approval replaces the scope and revokes pending
+   (`intent`) rows it no longer covers. Revocation is persisted and survives restart.
+2. **No final-boundary recheck.** A `commitIntent` decision captured before a restriction could
+   still submit. `beginSubmit(id, {contentVersion, mediaVersion, destination})` now reloads the
+   live approval and version under the lock and returns false instead of clicking.
+3. **Pre-restriction submits could be rewritten.** `recordApproval` only revokes rows that never
+   left `intent`. A `submitting`/`unknown`/`published` row keeps its real state and is tagged
+   `scopeSupersededBy`; its reason says it was submitted before the later restriction.
+4. **Accepted/queued without evidence was unrepresentable.** `markAccepted(id, {kind, ref})`
+   requires the platform acknowledgement receipt, stays `unknown` (not published), and never
+   authorizes a second submit.
+5. **Cross-process races.** A per-step external caller (one process per call) could lose an
+   intent in a read-modify-write race. Each mutation now takes `<ledger>.lock` (0600, stale
+   after 30 s), reloads committed state, then mutates; the in-process claim is unchanged.
+6. **Fail-open durability.** A corrupt/unreadable ledger was silently replaced with an empty one
+   (erasing the evidence that a submit may have happened). Loading now fails closed and never
+   overwrites the unreadable file.
+7. **Historical overwrite.** `recordHistorical` could replace a live intent/submit. It now
+   refuses; only an explicitly unverified history row may be upgraded by a real receipt.
+8. **Unbounded reconciliation.** Reconciliation is now durably bounded (default 5 attempts);
+   exhaustion is a manual-review state, never a re-post.
+9. **Approved version blocked by a revoked sibling.** An explicit approval for a new content
+   version could not replace an old never-submitted sibling. Revoked/failed siblings no longer
+   block an explicitly approved version; published/submitting/unknown siblings still do.
+
+New targeted tests in `src/core/publication-ledger.test.ts` (28 total in the file) cover: stale
+both-platform child vs newer Threads-only; revocation across restart; restriction between intent
+and final submit; version/media/destination recheck; concurrent submitters in one process and
+across separate instances; pre-restriction submission timing; published-before-restriction;
+explicit later both-platform approval (re-authorizes once, never resurrects a published post);
+accepted/queued receipt; fail-closed corrupt file; historical-overwrite refusal; bounded
+reconcile. No browser/platform/Telegram call, post, deletion, login or real ledger access.
+
+#### Exact integration contract for the external posting skill (not yet wired)
+
+The skill must use one stable `file` path and perform these calls in order, per destination:
+
+1. Owner approval → `recordApproval({ canonicalSource, contentVersion, mediaVersion?, destinations,
+   approvalRef, note? })`. `canonicalSource` is the stable brief/decision id, `contentVersion`
+   hashes the exact composer text, `mediaVersion` hashes the exact rendered media, and
+   `destinations` is the exact approved platform/account set. A newer approval replaces the scope.
+2. Before composing → `commitIntent({platform, account, canonicalSource, contentVersion,
+   mediaVersion?}, {approvalRef, composerReadback})`. Proceed **only** on `action === "submit"`;
+   on `suppress`/`review`, stop and report `reason`, never click.
+3. Immediately before the click, after the composer readback → `beginSubmit(id,
+   {contentVersion, mediaVersion, destination})`. Proceed **only** on `true`.
+4. Click exactly once, then record: post id/url → `markPublished`; accepted/queued acknowledgement
+   → `markAccepted`; timeout/ambiguous → `markUnconfirmed`. Never a second click, compensation
+   delete, or changed-text retry.
+5. A later visible post → `reconcile(id, {found, postId, url})` read-only within the bound.
+   `found:false` never means "not sent".
+6. On restart, a `submitting` row loads as `unknown`: reconcile, do not repost.
+7. Historical posts → `recordHistorical` with a real receipt or explicit `verified:false`.
+
+**Still not enforced:** the external skill does not call this contract yet, so the real Post path
+can bypass it. No external skill, manifest, allowlist, or browser profile was opened or changed.
+Activation and live verification remain the owner's call; this is source + local tests only.
+
 ## C — pibot-0xpf.10: truthful video geometry and upload metadata
 
 ### Changed here (contract + probe; activation pending)
@@ -105,19 +174,45 @@ and what is **not activated / not live-verified**.
 
 | Check | Result |
 | --- | --- |
-| `npm test -- --configLoader runner` | 165 files, 3325 tests passed |
+| `npm test -- --configLoader runner` | 165 files, 3344 tests passed (16 Nov re-run) |
 | `npm run typecheck` | passed (`tsc --noEmit`, no errors) |
 | `git diff --check` | passed (no whitespace errors) |
-| Targeted new suites | `publication-ledger.test.ts`, `media-geometry.test.ts` — 24 passed |
+| Targeted new suites | `publication-ledger.test.ts` — 28 passed; `media-geometry.test.ts` — 15 passed |
 | Targeted affected suites | `task-ledger.test.ts`, `tasks-plugin.test.ts` — 98 passed; `bot.test.ts` — 236 passed |
 
 Dependencies were installed only in this worktree from the existing lockfile
 (`npm ci --include=dev --ignore-scripts --prefer-offline`); manifests/lockfile unchanged.
 
 ## Remaining blockers / not done
-- B is not enforced until the external posting skill calls the guard at its Post boundary.
+- B is not enforced until the external posting skill calls the guard at its Post boundary. The
+  exact call order is in “Exact integration contract” above. This branch delivers source-level
+  scope/version handling and local tests only; it does **not** change the external skill, live
+  manifests, allowlists, browser profiles, or any real social ledger.
 - C has no in-repo producer for the offending route; activation at the external uploader is
   pending, and the original media was not inspected, downloaded or transcoded.
 - No production agent manifests, private runtime/vault/session files, credentials, real social
   ledgers, browser profiles, Telegram messages, schedules/queues or deployments were touched.
 - No merge, push, PR or broad issue closure; pibot-cida stays open pending real-path activation.
+
+## Review follow-up (15 Nov evidence) — disposition
+- Bound approval to canonical operation, destination set/account and content/media version:
+  **accepted and implemented** (`PublicationApproval` + `recordApproval`).
+- Newer restrictions revoke old pending intents: **accepted and implemented**, including reset
+  across restart; already-submitted rows are preserved, not rewritten.
+- Final submit boundary rechecks version: **accepted and implemented** (`beginSubmit` recheck).
+- Accepted/queued requires receipt; unknown is represented, never auto-reposted/deleted:
+  **accepted and implemented** (`markAccepted`, durable `unknown`, bounded reconcile).
+- Audit rather than trusting old green tests: **accepted**; found and fixed the nine gaps listed
+  under “Review extension” (scope, boundary, pre-restriction timing, receipt, cross-process lock,
+  fail-open corruption, historical overwrite, unbounded reconcile, revoked-sibling blocking).
+- Real click remains an external private workflow: **accepted as a boundary, not a live fix**.
+  No private skill was opened or modified; enforcement and live verification stay pending.
+
+### Verification plan (owner/supervisor, after authorization)
+1. Wire the external posting skill to the contract above against a dedicated test ledger file.
+2. Replay the stale-both-platform/Threads-only scenario in dry-run: expect one X `suppress`, the
+   Threads intent still submittable, and no second X submit after restart.
+3. Replay a delayed-visibility timeout: expect `unknown`, read-only reconciliation, no second Post.
+4. Confirm the ledger file is owner-only (0600) and the lock is released after each step.
+5. Only then treat the live duplicate-publication incident as mitigated; record the actual
+   platform post ids in the ledger rather than inferring them from profile history.
