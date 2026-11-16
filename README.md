@@ -304,6 +304,14 @@ A durable cooldown (`data/disk-guard.json`, 30 min) prevents cleanup loops and c
 bypassed by restarting. `PIBOT_DISK_CLEANUP_DIR` moves the skill dir; `PIBOT_DISK_GUARD=0`
 disables the guard entirely.
 
+Repeated low-water inside one **pressure episode** is reported once: the guard keeps a
+durable episode for a 6 h decision window, suppresses unchanged notices, and still
+reports critical deterioration and one recovery per episode. Admission callers that
+know a write size can pass `reserveBytes` to `ResourcePreflight.check`; no production
+job currently has a known output size, so durable-write admission remains documented
+rather than wired (see
+`docs/2026-11-16-disk-availability-episode-and-admission.md`).
+
 ## Testing
 
 ```bash
