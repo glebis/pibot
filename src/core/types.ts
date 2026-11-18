@@ -269,6 +269,8 @@ export interface AgentManifest {
   /** Names of host env vars (/^[A-Z][A-Z0-9_]*$/) that child processes (bash tool,
    * delegate_cli, herdr) may inherit. Children get a minimal allowlisted env otherwise. */
   envPassthrough?: string[];
+  /** "workroom" capability: absolute or ~-relative folders of Workroom vaults this agent may operate. */
+  workroom?: { vaults?: string[] };
   /** Host capability ids. Omit for the conservative default set; opt in to
    * external-data or mutation capabilities explicitly per agent. */
   capabilities?: string[];

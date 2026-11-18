@@ -13,6 +13,7 @@ import { devToolsPlugin } from "../plugins/dev-tools-plugin.js";
 import { docsPlugin } from "../plugins/docs-plugin.js";
 import { execPlugin } from "../plugins/exec-plugin.js";
 import { herdrPlugin } from "../plugins/herdr-plugin.js";
+import { workroomPlugin } from "../plugins/workroom-plugin.js";
 import { acpPlugin } from "../plugins/acp-plugin.js";
 import { installedAcpAgents } from "../acp/client.js";
 import { gmailPlugin } from "../plugins/gmail-plugin.js";
@@ -297,6 +298,11 @@ export const CAPABILITY_REGISTRY: readonly CapabilityDefinition[] = [
     id: "exec", defaultEnabled: false, tools: ["exec_run", "publication_preflight"],
     prompt: "exec_run runs commands from this agent's vetted exec allowlist: pass argv (array of strings, command first). NO shell — no pipes, redirections or substitutions; binaries are resolved and pinned, denied arguments (e.g. yt-dlp --exec, osascript -e) are refused, output is truncated and runs are time-capped. Use it for the vetted tooling (yt-dlp, whisperkit-cli, the youtube-transcript skill script, afplay, osascript wrappers); anything else is refused. Before promising or dispatching a native-video publication, call publication_preflight: it reads this agent's REAL allowlist and returns one precise blocker when upload is not available. Downloaded media and chat delivery are not publication; a missing upload capability is a local permission boundary, not a reason to request desktop-wide access.",
     create: (ctx) => execPlugin({ workspace: ctx.workspace, agentDir: ctx.agent.dir, envPassthrough: ctx.agent.manifest.envPassthrough }),
+  },
+  {
+    id: "workroom", defaultEnabled: false, tools: ["workroom_vaults", "workroom_help", "workroom_run"],
+    prompt: "workroom_vaults, workroom_help and workroom_run operate the owner's Workroom vaults through each vault's installed Workroom CLI: status, health checks, upkeep, connecting a vault and publishing a static site. Reads and previews run at once; writes, publishing online and recording a review ask the owner first, so say what you are about to ask before you run it. Publishing is always prepare → the owner inspects the local site → review of that exact id and digest → deploy. A deploy with an unknown outcome is never rerun: report it and let the owner check the provider. Secrets and remote serving are the owner's to run.",
+    create: (ctx) => workroomPlugin({ vaults: ctx.agent.manifest.workroom?.vaults, confirm: confirmMutation(ctx), envPassthrough: ctx.agent.manifest.envPassthrough }),
   },
   {
     id: "herdr", defaultEnabled: false, tools: ["herdr_dispatch", "herdr_read", "herdr_wait"],
