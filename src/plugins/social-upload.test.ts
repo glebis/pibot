@@ -1,0 +1,31 @@
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterEach, expect, it } from 'vitest';
+import { socialUploadAllowlist } from './social-upload.js';
+import { DEFAULT_EXEC_ALLOWLIST, browserUploadCapability, resolveExec } from './exec-plugin.js';
+
+const dirs: string[] = [];
+afterEach(() => { for (const dir of dirs.splice(0)) fs.rmSync(dir, {recursive:true,force:true}); });
+it('grants only social one contained real media file, keeps preflight aligned and rejects bypasses', async () => {
+ const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'social-upload-'))); dirs.push(base);
+ const agentDir = path.join(base,'social'); fs.mkdirSync(agentDir);
+ const media = path.join(base,'knower','media'); fs.mkdirSync(media,{recursive:true});
+ const file = path.join(media,'card.jpg'); fs.writeFileSync(file,Buffer.from([255,216,255,224]));
+ const bin = path.join(base,'agent-browser'); fs.writeFileSync(bin,'#!/bin/sh\nexit 0\n',{mode:0o755});
+ const policy = (id:string) => socialUploadAllowlist(id, agentDir, DEFAULT_EXEC_ALLOWLIST).map(e => e.bin === 'agent-browser' ? {...e,bin} : e);
+ const deps = {agentDir,workspace:agentDir};
+ const run = (args:string[], id='social') => resolveExec([bin,...args],deps,policy(id));
+ expect(browserUploadCapability(policy('social')).available).toBe(true);
+ expect(browserUploadCapability(policy('knower')).available).toBe(false);
+ expect((await run(['--cdp','9240','upload','@e1',file])).error).toBeUndefined();
+ expect((await run(['--cdp','9240','--session','xpost','--json','upload','input[type=file]',file])).error).toBeUndefined();
+ const outside = path.join(base,'private.jpg'); fs.writeFileSync(outside,Buffer.from([255,216,255]));
+ const link = path.join(media,'escape.jpg'); fs.symlinkSync(outside,link);
+ const hard = path.join(media,'hard.jpg'); fs.linkSync(outside,hard);
+ const dirLink = path.join(media,'linked'); fs.symlinkSync(base,dirLink);
+ const invalid = path.join(media,'fake.jpg'); fs.writeFileSync(invalid,'private text');
+ for(const args of [ ['--cdp','9230','upload','@e1',file], ['--cdp','9240','upload','@e1',outside], ['--cdp','9240','upload','@e1',link], ['--cdp','9240','upload','@e1',invalid], ['--cdp','9240','upload','@e1',hard], ['--cdp','9240','upload','@e1',path.join(dirLink,'private.jpg')], ['--cdp','9240','upload','@e1',path.join(media,'..','private.jpg')], ['--cdp','9240','upload','@e1',media], ['--cdp','9240','upload','@e1',file,file], ['--cdp','9240','upload','@e1','--help'] ]) expect((await run(args)).error).toBeTruthy();
+ expect((await run(['--cdp','9240','upload','@e1',file],'knower')).error).toBeTruthy();
+ expect((await run(['--cdp','9240','snapshot','-i'])).error).toBeUndefined();
+});

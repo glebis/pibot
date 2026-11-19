@@ -34,6 +34,8 @@ export type ExecValidateResult = { error: string } | { args: string[] };
 export interface ExecAllowEntry {
   /** command name as the agent would write it (resolved via PATH at call time) */
   bin: string;
+  /** Host-selected contained-media upload policy; absent for default agents. */
+  uploadMediaRoots?: readonly string[];
   /** if set: argv[1..] must START with exactly these literal args (after tilde expansion) */
   pin?: string[];
   /** arg patterns refused for this entry (defense in depth; prefer allowFlags) */
@@ -456,7 +458,7 @@ export function browserUploadCapability(allowlist: ExecAllowEntry[] = DEFAULT_EX
       detail: "no agent-browser entry pinned to --cdp 9240 is on this agent's exec allowlist",
     };
   }
-  if (!Object.prototype.hasOwnProperty.call(AB_SUBCOMMANDS, "upload")) {
+  if (!entry.uploadMediaRoots?.length) {
     return {
       available: false,
       boundary: "exec:agent-browser --cdp 9240",

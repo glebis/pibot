@@ -11,7 +11,8 @@ import { codexReportPlugin } from "../plugins/codex-report-plugin.js";
 import { delegateCommand, delegatePlugin, DELEGATE_CLIS } from "../plugins/delegate-plugin.js";
 import { devToolsPlugin } from "../plugins/dev-tools-plugin.js";
 import { docsPlugin } from "../plugins/docs-plugin.js";
-import { execPlugin } from "../plugins/exec-plugin.js";
+import { execPlugin, DEFAULT_EXEC_ALLOWLIST } from "../plugins/exec-plugin.js";
+import { socialUploadAllowlist } from "../plugins/social-upload.js";
 import { herdrPlugin } from "../plugins/herdr-plugin.js";
 import { workroomPlugin } from "../plugins/workroom-plugin.js";
 import { acpPlugin } from "../plugins/acp-plugin.js";
@@ -297,7 +298,7 @@ export const CAPABILITY_REGISTRY: readonly CapabilityDefinition[] = [
   {
     id: "exec", defaultEnabled: false, tools: ["exec_run", "publication_preflight"],
     prompt: "exec_run runs commands from this agent's vetted exec allowlist: pass argv (array of strings, command first). NO shell — no pipes, redirections or substitutions; binaries are resolved and pinned, denied arguments (e.g. yt-dlp --exec, osascript -e) are refused, output is truncated and runs are time-capped. Use it for the vetted tooling (yt-dlp, whisperkit-cli, the youtube-transcript skill script, afplay, osascript wrappers); anything else is refused. Before promising or dispatching a native-video publication, call publication_preflight: it reads this agent's REAL allowlist and returns one precise blocker when upload is not available. Downloaded media and chat delivery are not publication; a missing upload capability is a local permission boundary, not a reason to request desktop-wide access.",
-    create: (ctx) => execPlugin({ workspace: ctx.workspace, agentDir: ctx.agent.dir, envPassthrough: ctx.agent.manifest.envPassthrough }),
+    create: (ctx) => execPlugin({ workspace: ctx.workspace, agentDir: ctx.agent.dir, envPassthrough: ctx.agent.manifest.envPassthrough, allowlist: socialUploadAllowlist(ctx.agent.id, ctx.agent.dir, DEFAULT_EXEC_ALLOWLIST) }),
   },
   {
     id: "workroom", defaultEnabled: false, tools: ["workroom_vaults", "workroom_help", "workroom_run"],
