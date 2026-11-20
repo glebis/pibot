@@ -186,6 +186,32 @@ describe("destination-aware delivery receipts (bd pibot-cida)", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  it("sends local MP4 MEDIA as streaming video and retains the actual receipt", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-video-"));
+    try {
+      const file = path.join(dir, "clip.MP4");
+      fs.writeFileSync(file, "mp4");
+      const sendVideo = vi.fn(async () => ({ message_id: 31, chat: { id: 42 }, video: { file_id: "video" } }));
+      const sendDocument = vi.fn();
+      const t = transportWithApi({ sendVideo, sendDocument });
+      expect(await t.sendMedia("42", file)).toMatchObject({ messageId: 31, mediaType: "video", peer: "telegram:coach:42", evidence: "ack" });
+      expect(sendVideo).toHaveBeenCalledWith("42", expect.any(InputFile), { supports_streaming: true });
+      expect(sendDocument).not.toHaveBeenCalled();
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("does not silently downgrade a failed video send to a document", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-video-"));
+    try {
+      const file = path.join(dir, "clip.mp4");
+      fs.writeFileSync(file, "mp4");
+      const sendDocument = vi.fn();
+      const t = transportWithApi({ sendVideo: async () => { throw new Error("video rejected"); }, sendDocument });
+      await expect(t.sendMedia("42", file)).rejects.toThrow("video rejected");
+      expect(sendDocument).not.toHaveBeenCalled();
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it("tags a round video note as video_note with its destination", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-tg-receipt-"));
     const file = path.join(dir, "circle.mp4");

@@ -676,7 +676,7 @@ export class TelegramTransport implements Transport {
     return r;
   }
 
-  /** Telegram requires a fresh multipart upload for every profile-photo change. */
+  /** Deliver local images as photos, MP4s as inline videos, and other files as documents. */
   async sendMedia(chatId: string, source: string): Promise<TelegramReceipt | void> {
     // http(s) URL → Telegram fetches it; absolute local path → upload from disk.
     return this.enqueue(chatId, async (): Promise<TelegramReceipt | void> => {
@@ -691,6 +691,10 @@ export class TelegramTransport implements Transport {
       const isImage = /\.(jpe?g|png|webp|gif|heic)$/.test(lower);
       if (isImage) {
         return this.receiptFor(chatId, await this.sendTelegram(chatId, () => this.bot.api.sendPhoto(chatId, new InputFile(local))));
+      }
+      if (/\.mp4$/.test(lower)) {
+        // Preserve the response-derived medium/receipt; never silently downgrade a rejected video.
+        return this.receiptFor(chatId, await this.sendTelegram(chatId, () => this.bot.api.sendVideo(chatId, new InputFile(local), { supports_streaming: true })));
       }
       return this.receiptFor(chatId, await this.sendTelegram(chatId, () => this.bot.api.sendDocument(chatId, new InputFile(local))));
     });
