@@ -197,6 +197,19 @@ describe("default allowlist hardening (bypass regressions)", () => {
   const yt = (...args: string[]) => run("yt-dlp", ...args);
   const URL = "https://www.youtube.com/watch?v=abc123";
 
+  describe("fixed X LaunchAgent start", () => {
+    const target = `gui/${os.userInfo().uid}/com.pibot.browser-mate.x`;
+    it("allows only the exact non-killing kickstart", async () => {
+      const entry = allow.find(e => e.pin?.[0] === "kickstart");
+      expect(entry).toBeDefined();
+      if (!entry) return;
+      expect((await resolveExec([entry.bin, "kickstart", target], deps(), allow)).error).toBeUndefined();
+      for (const args of [["kickstart", "-k", target], ["kickstart", target, "extra"], ["kickstart", "gui/501/other"], ["bootout", target]]) {
+        expect((await resolveExec([entry.bin, ...args], deps(), allow)).error).toBeTruthy();
+      }
+    });
+  });
+
   describe("yt-dlp", () => {
     it("allows legitimate invocations", async () => {
       for (const args of [
@@ -214,6 +227,9 @@ describe("default allowlist hardening (bypass regressions)", () => {
     });
 
     it("refuses command-execution and file/credential bypass flags", async () => {
+      // --cookies-from-browser / --cookies are allowlisted since 2026-11-23 (see the cookie
+      // describe below); what stays refused is every other flag on this list, plus non-browser
+      // cookie values.
       for (const args of [
         ["--downloader", "/bin/sh", URL],
         ["--downloader=/bin/sh", URL],
@@ -224,9 +240,10 @@ describe("default allowlist hardening (bypass regressions)", () => {
         ["--plugin-dirs", "/tmp/p", URL],
         ["--config-locations", "/tmp/c.conf", URL],
         ["--config-location=/tmp/c.conf", URL],
-        ["--cookies-from-browser", "chrome", URL],
-        ["--cookies-from-browser=chrome", URL],
+        ["--cookies-from-browser", "~/Library/Application Support/Google/Chrome", URL],
+        ["--cookies-from-browser=chrome:Profile 1", URL],
         ["--cookies", "/tmp/c.txt", URL],
+        ["--cookies=~/.config/x/cookies.txt", URL],
         ["--netrc", URL],
         ["--username", "u", "--password", "p", URL],
         ["--batch-file", "/etc/passwd"],
@@ -734,6 +751,42 @@ describe("yt-dlp impersonation flags", () => {
       const allow = DEFAULT_EXEC_ALLOWLIST.filter((e) => e.bin === "yt-dlp");
       const bad = await resolveExec(["yt-dlp", "--impersonate", "chrome; rm -rf /", "https://youtu.be/x"], { agentDir: dir, workspace: dir }, allow);
       expect(bad.error).toMatch(/value for --impersonate is not allowed/);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe("yt-dlp browser-cookie flags (owner-approved 2026-11-23)", () => {
+  const IG = "https://www.instagram.com/p/CODWFDYHEg4/";
+  const run = (dir: string, ...args: string[]) =>
+    resolveExec(["yt-dlp", ...args], { agentDir: dir, workspace: dir }, DEFAULT_EXEC_ALLOWLIST.filter((e) => e.bin === "yt-dlp"));
+
+  it("allows --cookies-from-browser for chrome|safari|firefox only", async () => {
+    const dir = testTmpDir("ytck-browser-");
+    try {
+      for (const b of ["chrome", "safari", "firefox"]) {
+        expect((await run(dir, "--skip-download", "--cookies-from-browser", b, "-J", IG)).error, b).toBeUndefined();
+        expect((await run(dir, `--cookies-from-browser=${b}`, "-J", IG)).error, b).toBeUndefined();
+      }
+      for (const bad of ["chromium", "edge", "chrome:Default", "chrome+gnomekeyring", "", "/tmp/x"]) {
+        expect((await run(dir, "--cookies-from-browser", bad, IG)).error, bad).toMatch(/value for --cookies-from-browser/);
+      }
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("bounds --cookies to a file the agent owns, and refuses the jar dump", async () => {
+    const dir = testTmpDir("ytck-file-");
+    try {
+      fs.mkdirSync(path.join(dir, "media"), { recursive: true });
+      fs.writeFileSync(path.join(dir, "media", "ig-cookies.txt"), "# Netscape HTTP Cookie File\n");
+      expect((await run(dir, "--skip-download", "--cookies", "media/ig-cookies.txt", "-J", IG)).error).toBeUndefined();
+      expect((await run(dir, "--skip-download", `--cookies=${path.join(dir, "media", "ig-cookies.txt")}`, "-J", IG)).error).toBeUndefined();
+      for (const bad of ["/tmp/c.txt", "../c.txt", "~/c.txt", "scripts/c.txt"]) {
+        expect((await run(dir, "--cookies", bad, IG)).error, bad).toMatch(/--cookies must name a cookie file under/);
+      }
+      // yt-dlp writes the loaded browser jar back into --cookies: that combination would hand the
+      // agent a plaintext copy of the browser session, so it is refused even with an in-tree path.
+      expect((await run(dir, "--cookies", "media/ig-cookies.txt", "--cookies-from-browser", "chrome", "-J", IG)).error)
+        .toMatch(/--cookies together with --cookies-from-browser/);
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 });

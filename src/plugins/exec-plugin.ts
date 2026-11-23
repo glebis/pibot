@@ -108,18 +108,70 @@ function ytOutputOk(v: string, deps: ExecPluginDeps): boolean {
   return !YT_PROTECTED_DIRS.has(first.toLowerCase());
 }
 
-/** yt-dlp path policy for -o/--output (both "-o V" and "--output=V" forms). */
+/** Split a `--flag=value` / `--flag value` pair; returns [value, index-of-value] or undefined when absent. */
+function flagValue(rest: string[], flag: string, i: number): { value: string; next: number } | undefined {
+  const arg = rest[i];
+  const eq = arg.startsWith(`${flag}=`) ? flag.length : -1;
+  if (eq > 0) return { value: arg.slice(eq + 1), next: i };
+  if (arg === flag && i + 1 < rest.length) return { value: rest[i + 1], next: i + 1 };
+  return undefined;
+}
+
+/**
+ * yt-dlp path policy: -o/--output must land in the agent's own dirs (see ytOutputOk), and a
+ * --cookies file must too. Cookie-file rules (owner-approved 2026-11-23):
+ * - a cookie jar is a credential the agent then HOLDS, so it may only be a file the owner placed
+ *   in the agent's own tree; and
+ * - `--cookies` + `--cookies-from-browser` in one argv are refused. yt-dlp writes the loaded jar
+ *   back to `--cookies` on exit, which would turn "yt-dlp reads the browser session internally"
+ *   into "the agent gets a plaintext dump of the browser session it can read, copy or upload".
+ */
 function validateYtDlp(rest: string[], deps: ExecPluginDeps): ExecValidateResult {
+  let cookieFile: string | undefined;
+  let fromBrowser = false;
   for (let i = 0; i < rest.length; i++) {
-    const arg = rest[i];
-    const eq = arg.startsWith("--output=") ? arg.indexOf("=") : -1;
-    const value = eq > 0 ? arg.slice(eq + 1) : arg === "-o" || arg === "--output" ? rest[++i] : undefined;
-    if (value === undefined) continue;
-    if (!ytOutputOk(value, deps)) {
+    const out = flagValue(rest, "--output", i) ?? (rest[i] === "-o" && i + 1 < rest.length ? { value: rest[i + 1], next: i + 1 } : undefined);
+    if (out && !ytOutputOk(out.value, deps)) {
       return { error: "refused: yt-dlp -o/--output must write under the agent's workspace or agent dir (no type prefixes, not into scripts/extensions/skills) — this value is not allowed" };
     }
+    const jar = flagValue(rest, "--cookies", i);
+    if (jar) {
+      if (!ytCookieFileOk(jar.value, deps)) {
+        return { error: "refused: yt-dlp --cookies must name a cookie file under the agent's workspace or agent dir (owner-placed) — this value is not allowed" };
+      }
+      cookieFile = jar.value;
+    }
+    if (flagValue(rest, "--cookies-from-browser", i)) fromBrowser = true;
+  }
+  if (cookieFile !== undefined && fromBrowser) {
+    return { error: "refused: --cookies together with --cookies-from-browser is not allowed — yt-dlp saves the browser's jar into that file, so the agent would hold the browser session as plaintext. Use one or the other" };
   }
   return { args: rest };
+}
+
+/** --cookies path policy: existing regular file inside the agent's workspace or agent dir (no scripts/extensions/skills). */
+function ytCookieFileOk(v: string, deps: ExecPluginDeps): boolean {
+  if (!YT_TEMPLATE_SHAPE(v)) return false;
+  // yt-dlp reads (and may rewrite) this file: require it to exist as a real file, not a device/FIFO/symlink out of the tree.
+  let real: string;
+  try {
+    real = fs.realpathSync(path.resolve(deps.workspace, resolveTilde(v)));
+    if (!fs.statSync(real).isFile()) return false;
+  } catch {
+    // Not created yet: still bound the PATH so a later write stays inside the agent's tree.
+    real = canonicalize(path.resolve(deps.workspace, resolveTilde(v))) ?? "";
+  }
+  const roots = [deps.workspace, deps.agentDir].map((r) => {
+    try {
+      return fs.realpathSync(path.resolve(r));
+    } catch {
+      return path.resolve(r);
+    }
+  });
+  const root = roots.find((r) => real === r || real.startsWith(r + path.sep));
+  if (!root) return false;
+  const first = path.relative(root, real).split(path.sep)[0] ?? "";
+  return !YT_PROTECTED_DIRS.has(first.toLowerCase());
 }
 const GH_JQ = /^[A-Za-z0-9_.\[\]-]+$/;
 const GH_ENDPOINT = /^repos\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+(\/[A-Za-z0-9._\/-]*)?(\?[A-Za-z0-9=&_.-]*)?$/;
@@ -318,13 +370,15 @@ function validateAgentBrowser(rest: string[], deps: ExecPluginDeps): ExecValidat
  * - python3 is pinned to the single youtube-transcript script (bare python3 = arbitrary code)
  * - osascript only runs script FILES under <agentDir>/scripts (see validateOsascript)
  * - yt-dlp, gh and curl use strict ALLOWLISTS of flags (denylists were bypassable: --downloader,
- *   --ffmpeg-location, --plugin-dirs, --config-locations, --cookies-from-browser, ...)
+ *   --ffmpeg-location, --plugin-dirs, --config-locations, ...)
  *
  * yt-dlp allowed set (https URL positional(s) required): --skip-download, --write-subs, --write-auto-subs,
  *   --sub-langs/--sub-lang, --sub-format, --convert-subs (srt|vtt|ass|lrc), --list-subs, --dump-json/-j,
  *   --dump-single-json/-J, --print/-O (plain field/template), --no-playlist, --playlist-items, -f/--format,
  *   -x/--extract-audio, --audio-format, --no-warnings, -q/--quiet, --no-progress, -o/--output
- *   (paths under the agent's workspace or agent dir — see validateYtDlp).
+ *   (paths under the agent's workspace or agent dir — see validateYtDlp), --cookies-from-browser
+ *   (chrome|safari|firefox only) and --cookies (owner-placed file inside those dirs; never together
+ *   with --cookies-from-browser).
  * gh: `gh api repos/<o>/<r>[/...]` with only --jq/-q, --paginate, -H "Accept: ..."; `gh repo view <o>/<r>` with
  *   only --json / --jq. No methods, fields, --input, --web.
  */
@@ -374,6 +428,13 @@ export const DEFAULT_EXEC_ALLOWLIST: ExecAllowEntry[] = [
       { flag: "--no-progress" },
       { flag: "-o", takesValue: true, valueRe: predicateRe(YT_TEMPLATE_SHAPE) },
       { flag: "--output", takesValue: true, valueRe: predicateRe(YT_TEMPLATE_SHAPE) },
+      // Owner-approved 2026-11-23 (knower, IG carousel slides behind require_login). This delegates
+      // the owner's logged-in browser session to yt-dlp for any site it has an extractor for; the
+      // value is a bare browser NAME only — no :PROFILE, no +KEYRING, no file paths.
+      { flag: "--cookies-from-browser", takesValue: true, valueRe: /^(chrome|safari|firefox)$/ },
+      // Same approval, narrower form: an owner-exported jar placed inside the agent's own tree.
+      // Path policy + the --cookies/--cookies-from-browser conflict gate live in validateYtDlp.
+      { flag: "--cookies", takesValue: true, valueRe: predicateRe(YT_TEMPLATE_SHAPE) },
     ],
     allowPositionalRe: /^https:\/\/[A-Za-z0-9.-]+(:[0-9]+)?(\/\S*)?$/,
     positionals: { min: 1 },
@@ -439,6 +500,8 @@ export const DEFAULT_EXEC_ALLOWLIST: ExecAllowEntry[] = [
   // command set: no eval/upload/download/cookies/chat/batch/network/auth/dashboard; screenshot
   // paths stay inside the agent's workspace or agent dir. See browser-mate skill (loopback only).
   { bin: "agent-browser", pin: ["--cdp", "9240"], validate: validateAgentBrowser },
+  // Start only the owner's fixed GUI login job; no -k (kill), other jobs, or trailing args.
+  { bin: "/bin/launchctl", pin: ["kickstart", `gui/${os.userInfo().uid}/com.pibot.browser-mate.x`], positionals: { min: 0, max: 0 } },
 ];
 
 /**
