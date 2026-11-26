@@ -204,7 +204,7 @@ export const CAPABILITY_REGISTRY: readonly CapabilityDefinition[] = [
   },
   {
     id: "research-intake", defaultEnabled: true, tools: ["research_intake_run"],
-    prompt: "research_intake_run runs a 3–5 question intake flow in the owner's chat with inline progress, skip/exit, and persisted analytics. Use it for structured research intake instead of asking questions one by one in prose.",
+    prompt: "research_intake_run runs a 3–5 question intake flow in the owner's chat with inline progress, skip/exit, and persisted analytics. Use it for structured research intake instead of asking questions one by one in prose. Pass deadlineAt (the scheduled occurrence's cutoff) for a time-bounded run so no question outlives its window, and do NOT use the wizard to reconfirm a scope a recurring schedule already authorizes — call digest_scope_check instead; a preauthorized sweep must not enter a three-question intake wizard.",
     available: (ctx) => Boolean(ctx.intake && ctx.ask),
     create: (ctx) => researchIntakePlugin({ agentId: ctx.agent.id, chat: ctx.chat, ask: ctx.ask!, store: ctx.intake! }),
   },

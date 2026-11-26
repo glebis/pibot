@@ -444,6 +444,13 @@ export interface ScopeCheck {
   outside: string[];
   /** requested subjects the owner explicitly excluded */
   excluded: string[];
+  /**
+   * true when the recorded occurrence's result window has already closed. This does not
+   * change the authorization verdict (an authorized scope still needs no re-confirmation);
+   * it tells the caller that a NEW scope question for this occurrence would be stale and
+   * must not be asked (bd pibot-sfsv).
+   */
+  expired: boolean;
 }
 
 /**
@@ -455,6 +462,8 @@ export interface RecordedScope {
   scope: string[];
   exclusions?: string[];
   authorization?: DigestAuthorization;
+  /** the recorded result deadline, when the source had a usable one */
+  cutoffAt?: number;
   /**
    * false when the source contract failed normalization. A known prohibition still blocks,
    * but an incomplete record never CERTIFIES authorization — it fails closed instead.
@@ -468,6 +477,7 @@ function recordedScopeOf(source: DigestContract | KnownContractConstraints | Rec
     scope: uniqueSubjects(source.scope),
     ...(source.exclusions !== undefined ? { exclusions: uniqueSubjects(source.exclusions) } : {}),
     ...("authorization" in source && source.authorization ? { authorization: source.authorization } : {}),
+    ...("cutoffAt" in source && source.cutoffAt !== undefined ? { cutoffAt: source.cutoffAt } : {}),
     ...("complete" in source && source.complete !== undefined ? { complete: source.complete } : {}),
   };
 }
@@ -490,6 +500,7 @@ function recordedScopeOf(source: DigestContract | KnownContractConstraints | Rec
 export function scopeConfirmationRequired(
   source: DigestContract | KnownContractConstraints | RecordedScope | undefined,
   requested: string[],
+  opts: { now?: number } = {},
 ): ScopeCheck {
   const subjects = uniqueSubjects(requested);
   const record = recordedScopeOf(source);
@@ -501,8 +512,12 @@ export function scopeConfirmationRequired(
       reason: "no authorized scope is on record",
       outside: subjects,
       excluded: [],
+      expired: false,
     };
   }
+  // Expiry is reported only when the caller supplies its clock: an absent clock means the
+  // window was not judged, not that the occurrence is still open.
+  const expired = record.cutoffAt !== undefined && opts.now !== undefined && opts.now >= record.cutoffAt;
   const authorized = new Set(record.scope);
   const excludedSet = new Set(record.exclusions ?? []);
   const excluded = subjects.filter((subject) => excludedSet.has(subject));
@@ -516,6 +531,7 @@ export function scopeConfirmationRequired(
       reason: `the owner excluded ${excluded.join(", ")} from this occurrence${alsoOutside}`,
       outside,
       excluded,
+      expired,
     };
   }
   if (outside.length) {
@@ -526,6 +542,7 @@ export function scopeConfirmationRequired(
       reason: `not in the authorized scope: ${outside.join(", ")}`,
       outside,
       excluded: [],
+      expired,
     };
   }
   if (record.complete === false) {
@@ -539,6 +556,7 @@ export function scopeConfirmationRequired(
       reason: "the scheduled contract is incomplete, so the recorded scope cannot be certified for work",
       outside: [],
       excluded: [],
+      expired,
     };
   }
   return {
@@ -550,6 +568,7 @@ export function scopeConfirmationRequired(
       : "the owner already authorized this scope; do not re-confirm",
     outside: [],
     excluded: [],
+    expired,
   };
 }
 
@@ -716,18 +735,20 @@ export interface ScopeRecord {
   scope: string[];
   exclusions?: string[];
   authorization?: DigestAuthorization;
+  /** the recorded result deadline, when the source had a usable one */
+  cutoffAt?: number;
   complete: boolean;
 }
 
 /** Extract the recorded constraints from a normalization result, contract or not. */
 export function scopeRecordFromNormalized(normalized: NormalizedContract): ScopeRecord | undefined {
   if (normalized.contract) {
-    const { scope, exclusions, authorization } = normalized.contract;
-    return { scope, ...(exclusions !== undefined ? { exclusions } : {}), authorization, complete: true };
+    const { scope, exclusions, authorization, cutoffAt } = normalized.contract;
+    return { scope, ...(exclusions !== undefined ? { exclusions } : {}), authorization, cutoffAt, complete: true };
   }
-  const { scope, exclusions, workflowId } = normalized.known;
+  const { scope, exclusions, workflowId, cutoffAt } = normalized.known;
   if (!workflowId && !scope.length && exclusions === undefined) return undefined;
-  return { scope, ...(exclusions !== undefined ? { exclusions } : {}), complete: false };
+  return { scope, ...(exclusions !== undefined ? { exclusions } : {}), ...(cutoffAt !== undefined ? { cutoffAt } : {}), complete: false };
 }
 
 /**

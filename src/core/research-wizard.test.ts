@@ -117,3 +117,67 @@ describe("ResearchWizard", () => {
     expect(store.get(r.sessionId)!.answers[0]).toMatchObject({ key: "topic", skipped: true, modality: "none" });
   });
 });
+describe("ResearchWizard terminal-state guards (bd pibot-sfsv)", () => {
+  it("stops asking once the occurrence deadline has passed", async () => {
+    const dir = tmpDir();
+    const store = new IntakeStore(dir);
+    let now = 1_000;
+    const deadlineAt = 2_000;
+    const calls: string[] = [];
+    const ask = vi.fn(async (_chat: unknown, spec: { text: string }) => {
+      calls.push(spec.text);
+      now = deadlineAt + 1; // the owner answered, but the result window closed meanwhile
+      return { choice: "metrics", index: 0, via: "button" as const };
+    });
+    const wizard = new ResearchWizard({ ask, store, now: () => now, deadlineAt });
+    const r = await wizard.run("assistant", CHAT, "research-brief", Q);
+    expect(calls).toHaveLength(1); // no second question after the cutoff
+    expect(r).toMatchObject({ status: "skipped", reason: "deadline" });
+    expect(store.get(r.sessionId)!.status).toBe("skipped");
+  });
+
+  it("does not record a literal 'skip' as the answer to a required question", async () => {
+    const dir = tmpDir();
+    const store = new IntakeStore(dir);
+    const { ask, calls } = scriptedAsk([
+      { choice: "skip", index: -1, via: "text" },
+      { choice: "metrics", index: 0, via: "button" },
+      { choice: "4", index: 3, via: "button" },
+      { choice: "none", index: -1, via: "text" },
+    ]);
+    const wizard = new ResearchWizard({ ask, store, now: () => 1_700_000_000_000 });
+    const r = await wizard.run("assistant", CHAT, "research-brief", Q);
+    expect(calls).toHaveLength(4); // the required question was asked twice, then the rest once
+    expect(r.answers.topic).toBe("metrics");
+    expect(store.get(r.sessionId)!.answers[0]).toMatchObject({ key: "topic", value: "metrics", skipped: false });
+  });
+
+  it("ends the flow honestly when a required question is skipped twice", async () => {
+    const dir = tmpDir();
+    const store = new IntakeStore(dir);
+    const { ask, calls } = scriptedAsk([
+      { choice: "skip", index: -1, via: "text" },
+      { choice: "skip", index: -1, via: "text" },
+    ]);
+    const wizard = new ResearchWizard({ ask, store, now: () => 1_700_000_000_000 });
+    const r = await wizard.run("assistant", CHAT, "research-brief", Q);
+    expect(calls).toHaveLength(2);
+    expect(r).toMatchObject({ status: "skipped", reason: "required-skip" });
+    expect(store.get(r.sessionId)!.answers[0]).toMatchObject({ key: "topic", skipped: true });
+  });
+
+  it("records a real per-question latency for a typed skip, not the epoch timestamp", async () => {
+    const dir = tmpDir();
+    const store = new IntakeStore(dir);
+    const { ask } = scriptedAsk([
+      { choice: "metrics", index: 0, via: "button" },
+      { choice: "skip", index: -1, via: "text" },
+      { choice: "none", index: -1, via: "text" },
+    ]);
+    const wizard = new ResearchWizard({ ask, store, now: () => 1_700_000_000_000 });
+    const r = await wizard.run("assistant", CHAT, "research-brief", Q);
+    const skipped = store.get(r.sessionId)!.answers.find((a) => a.key === "depth")!;
+    expect(skipped.skipped).toBe(true);
+    expect(skipped.latencyMs).toBe(0); // fixed clock → no elapsed time, never 1.7e12
+  });
+});

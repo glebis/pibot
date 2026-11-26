@@ -117,6 +117,7 @@ export function digestPlugin(deps: DigestPluginDeps): InlineExtension {
   const stateDir = path.join(path.resolve(agentDir), "state");
   const storePath = path.join(stateDir, "digest-verdict.json");
   const date = () => new Date((deps.now ?? Date.now)()).toISOString().slice(0, 10);
+  const now = () => (deps.now ?? Date.now)();
 
   const read = (): StoredVerdict | undefined => {
     try {
@@ -184,7 +185,7 @@ export function digestPlugin(deps: DigestPluginDeps): InlineExtension {
               // still forbids the subject, and a recorded scope is still authoritative. Nothing
               // missing is invented, so the caller can act on the prohibition without a verdict.
               const scopeRecord = scopeRecordFromNormalized(stored);
-              const scopeCheck = scopeConfirmationRequired(scopeRecord, subjects.map((entry) => entry.subject));
+              const scopeCheck = scopeConfirmationRequired(scopeRecord, subjects.map((entry) => entry.subject), { now: now() });
               return {
                 content: [{ type: "text", text: `Cannot record a digest verdict: the scheduled contract is incomplete (${detail}).${scopeCheck.decision === "excluded" ? ` Scope blocked: ${scopeCheck.reason}.` : ""}` }],
                 details: {
@@ -197,7 +198,7 @@ export function digestPlugin(deps: DigestPluginDeps): InlineExtension {
                 },
               };
             }
-            const result = contractVerdict(stored.contract, subjects, { now: (deps.now ?? Date.now)() });
+            const result = contractVerdict(stored.contract, subjects, { now: now() });
             view = result.view;
             const settled = result.phase === "settled";
             // One final summary per occurrence: repeating an identical settled verdict for the
@@ -220,7 +221,7 @@ export function digestPlugin(deps: DigestPluginDeps): InlineExtension {
             extra.phase = result.phase;
             extra.settled = settled;
             extra.coverage = result.coverage;
-            extra.scopeCheck = scopeConfirmationRequired(stored.contract, subjects.map((entry) => entry.subject));
+            extra.scopeCheck = scopeConfirmationRequired(stored.contract, subjects.map((entry) => entry.subject), { now: now() });
             extra.duplicateSummary = duplicateSummary;
             if (duplicateSummary) {
               return {
@@ -276,7 +277,7 @@ export function digestPlugin(deps: DigestPluginDeps): InlineExtension {
           let changed: boolean;
           let view: DigestVerdictView;
           if (previous.contract) {
-            const result = contractVerdict(previous.contract, subjects, { now: (deps.now ?? Date.now)(), late: true });
+            const result = contractVerdict(previous.contract, subjects, { now: now(), late: true });
             view = result.view;
             changed = view.verdict !== previous.view.verdict || view.headline !== previous.view.headline;
             if (changed) {
@@ -336,15 +337,18 @@ export function digestPlugin(deps: DigestPluginDeps): InlineExtension {
             contract = recorded(params.workflowId);
             source = contract;
           }
-          const check = scopeConfirmationRequired(source, params.subjects);
+          const check = scopeConfirmationRequired(source, params.subjects, { now: now() });
           const incompleteNote = gapCodes.length
             ? ` The contract is incomplete (${gapCodes.join(", ")}), so only the recorded constraints are judged.`
             : "";
+          const expiredNote = check.expired
+            ? " This occurrence's result window has already closed: do not start new work or ask a fresh scope question for it; reconcile it only as late/expired evidence."
+            : "";
           const text = check.decision === "excluded"
-            ? `Scope blocked: ${check.reason}. Do not search or ask to reconfirm the excluded subject(s).${incompleteNote}`
+            ? `Scope blocked: ${check.reason}. Do not search or ask to reconfirm the excluded subject(s).${incompleteNote}${expiredNote}`
             : check.decision === "needs-authority"
-              ? `Scope confirmation required: ${check.reason}.${incompleteNote}`
-              : `No scope confirmation needed: ${check.reason}.${incompleteNote}`;
+              ? `Scope confirmation required: ${check.reason}.${incompleteNote}${expiredNote}`
+              : `No scope confirmation needed: ${check.reason}.${incompleteNote}${expiredNote}`;
           return {
             content: [{ type: "text", text }],
             details: {
@@ -356,6 +360,7 @@ export function digestPlugin(deps: DigestPluginDeps): InlineExtension {
               excluded: check.excluded,
               contractUsable: Boolean(contract),
               gapCodes,
+              expired: check.expired,
               occurrence: contract ? contractOccurrenceKey(contract) : undefined,
             },
           };

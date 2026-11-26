@@ -250,7 +250,7 @@ export interface WizardQuestion {
   options?: string[];
   /** scale upper bound (buttons 1..max, ≤6) */
   max?: number;
-  /** required questions cannot be skipped; timeout ends the run */
+  /** required questions cannot be skipped: skip is asked once more, then the run ends; timeout ends the run */
   required?: boolean;
 }
 
@@ -258,6 +258,8 @@ export interface WizardResult {
   sessionId: string;
   status: "completed" | "skipped" | "failed";
   answers: Record<string, string | number | boolean | undefined>;
+  /** why the flow stopped without completing (never a fabricated answer) */
+  reason?: "deadline" | "required-skip";
 }
 
 const WIZARD_MAX_QUESTIONS = 5;
@@ -271,6 +273,12 @@ export class ResearchWizard {
       store: IntakeStore;
       /** question timeout for every step (QuestionBus default 10m when unset) */
       timeoutMs?: number;
+      /**
+       * Absolute epoch-ms after which NO further question may be asked. A scheduled
+       * occurrence's cutoff belongs here: once the window has closed, continuing the
+       * wizard asks the owner about work that can no longer be delivered (bd pibot-sfsv).
+       */
+      deadlineAt?: number;
       now?: () => number;
     }
   ) {}
@@ -287,11 +295,19 @@ export class ResearchWizard {
     const sess = this.deps.store.createSession(agentId, chat, flow, questions.map((q) => q.key));
     const answers: WizardResult["answers"] = {};
     const total = questions.length;
+    const nowMs = (): number => this.deps.now?.() ?? Date.now();
+    const reasked = new Set<string>();
 
     try {
       for (let i = 0; i < total; i++) {
+        // A closed result window is terminal: do not start another question for this
+        // occurrence, even if the previous answer just arrived.
+        if (this.deps.deadlineAt !== undefined && nowMs() >= this.deps.deadlineAt) {
+          this.deps.store.finishSession(sess.id, "skipped");
+          return { sessionId: sess.id, status: "skipped", answers, reason: "deadline" };
+        }
         const q = questions[i];
-        const started = this.deps.now?.() ?? Date.now();
+        const started = nowMs();
         const progress = `(${i + 1}/${total}) `;
         const skipHint = q.required ? "" : " — reply skip or exit anytime";
         let raw: QuestionAnswer;
@@ -314,13 +330,25 @@ export class ResearchWizard {
           this.deps.store.finishSession(sess.id, "skipped");
           return { sessionId: sess.id, status: "skipped", answers };
         }
-        if (SKIP_RE.test(raw.choice) && !q.required) {
-          this.deps.store.recordAnswer(sess.id, q.key, { modality: modalityOf(raw), skipped: true, latencyMs: this.deps.now?.() ?? 0 - started, kind: q.kind, question: q.question });
+        if (SKIP_RE.test(raw.choice)) {
+          if (q.required && !reasked.has(q.key)) {
+            // A required question cannot be skipped. Ask it ONE more time instead of
+            // recording the literal word "skip" as the owner's answer; a second skip
+            // ends the flow honestly (no fabricated value, no unbounded re-ask loop).
+            reasked.add(q.key);
+            i -= 1;
+            continue;
+          }
+          this.deps.store.recordAnswer(sess.id, q.key, { modality: modalityOf(raw), skipped: true, latencyMs: nowMs() - started, kind: q.kind, question: q.question });
           answers[q.key] = undefined;
+          if (q.required) {
+            this.deps.store.finishSession(sess.id, "skipped");
+            return { sessionId: sess.id, status: "skipped", answers, reason: "required-skip" };
+          }
           continue;
         }
         if (raw.timedOut || raw.replaced) {
-          this.deps.store.recordAnswer(sess.id, q.key, { modality: modalityOf(raw), skipped: true, latencyMs: this.deps.now?.() ?? 0 - started, kind: q.kind, question: q.question });
+          this.deps.store.recordAnswer(sess.id, q.key, { modality: modalityOf(raw), skipped: true, latencyMs: nowMs() - started, kind: q.kind, question: q.question });
           if (q.required) {
             // a required question timing out ends the run — no re-ask loop
             this.deps.store.finishSession(sess.id, "skipped");
@@ -340,7 +368,7 @@ export class ResearchWizard {
           value: value as string | number | boolean,
           modality: modalityOf(raw),
           skipped: false,
-          latencyMs: (this.deps.now?.() ?? Date.now()) - started,
+          latencyMs: nowMs() - started,
           kind: q.kind,
           question: q.question,
         });

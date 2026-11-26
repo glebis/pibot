@@ -272,7 +272,19 @@ describe("scopeConfirmationRequired — preserve genuine authorization prompts",
     expect(check.decision).toBe("authorized");
     expect(check.required).toBe(false);
     expect(check.blocked).toBe(false);
+    expect(check.expired).toBe(false);
     expect(check.reason).toContain("do not re-confirm");
+  });
+
+  it("marks a closed occurrence as expired without turning an authorized scope into a new question", () => {
+    const before = scopeConfirmationRequired(contract(), ["ai-agents"], { now: CUTOFF - 1 });
+    expect(before).toMatchObject({ decision: "authorized", expired: false });
+    const after = scopeConfirmationRequired(contract(), ["ai-agents"], { now: CUTOFF + 1 });
+    expect(after).toMatchObject({ decision: "authorized", required: false, blocked: false, expired: true });
+    const excluded = scopeConfirmationRequired(contract({ exclusions: ["ads"] }), ["ads"], { now: CUTOFF + 1 });
+    expect(excluded).toMatchObject({ decision: "excluded", blocked: true, expired: true });
+    // Without a caller clock the window is not judged, so nothing is claimed about expiry.
+    expect(scopeConfirmationRequired(contract(), ["ai-agents"]).expired).toBe(false);
   });
 
   it("still requires authorization for a subject outside the scope", () => {

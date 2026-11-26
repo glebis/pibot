@@ -27,6 +27,8 @@ export function researchIntakePlugin(deps: ResearchIntakePluginDeps): InlineExte
           `Run a structured intake flow in the owner's chat: 3–5 sequential questions rendered with inline progress.`,
           `Each question has a kind: choice (options ≤5, or it auto-polls), confirm (yes/no), scale (1..max buttons), text (free text or voice note).`,
           `Optional questions show a Skip button; typed "skip" skips, "exit" aborts the flow. Answers persist and are returned as JSON.`,
+          `Pass deadlineAt (epoch ms) for a scheduled or otherwise time-bounded run: once that instant passes no further question is asked, so a closed occurrence cannot keep questioning the owner.`,
+          `Do NOT use this flow to reconfirm a scope a scheduled task already authorizes — use the digest capability's scope check for that.`,
         ].join(" "),
         parameters: Type.Object({
           flow: Type.String({ description: "Flow name, e.g. 'research-brief'" }),
@@ -42,6 +44,7 @@ export function researchIntakePlugin(deps: ResearchIntakePluginDeps): InlineExte
             { minItems: 3, maxItems: 5, description: "3–5 questions" }
           ),
           timeoutMinutes: Type.Optional(Type.Number({ description: "per-question timeout (default 10m)" })),
+          deadlineAt: Type.Optional(Type.Number({ description: "absolute epoch-ms after which no further question may be asked (e.g. the scheduled occurrence's cutoff); the flow stops with status skipped instead of outliving its window" })),
         }),
         async execute(_tcid, params) {
           try {
@@ -50,6 +53,7 @@ export function researchIntakePlugin(deps: ResearchIntakePluginDeps): InlineExte
                 (await ask(spec)) ?? { choice: "", index: -1, via: "button", timedOut: true },
               store,
               timeoutMs: params.timeoutMinutes ? params.timeoutMinutes * 60e3 : undefined,
+              ...(params.deadlineAt !== undefined ? { deadlineAt: params.deadlineAt } : {}),
             });
             const r = await wizard.run(
               agentId,
@@ -58,7 +62,7 @@ export function researchIntakePlugin(deps: ResearchIntakePluginDeps): InlineExte
               params.questions as WizardQuestion[]
             );
             const stats = store.stats({ flow: params.flow });
-            const text = `Intake ${r.status} (session ${r.sessionId})\n${JSON.stringify(r.answers)}\nflow stats: ${stats.answered} answered · ${stats.skipPct}% skipped · ${stats.avgLatencyMs}ms avg`;
+            const text = `Intake ${r.status} (session ${r.sessionId})${r.reason ? ` — ${r.reason}` : ""}\n${JSON.stringify(r.answers)}\nflow stats: ${stats.answered} answered · ${stats.skipPct}% skipped · ${stats.avgLatencyMs}ms avg`;
             return { content: [{ type: "text", text: truncate(text, 2500) }], details: r };
           } catch (e) {
             return { content: [{ type: "text", text: `ERROR: ${e instanceof Error ? e.message : String(e)}` }], details: {} };

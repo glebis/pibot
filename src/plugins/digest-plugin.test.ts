@@ -289,8 +289,9 @@ describe("scheduled digest contract (bd pibot-sfsv)", () => {
       contract: CONTRACT,
     });
     const r = await call("digest_scope_check", { subjects: ["ai-agents", "local-llms"], workflowId: "sc_igkw5m" });
-    expect(r.details).toMatchObject({ required: false, occurrence: "sc_igkw5m@2026-11-15" });
+    expect(r.details).toMatchObject({ required: false, expired: true, occurrence: "sc_igkw5m@2026-11-15" });
     expect(r.content[0].text).toContain("No scope confirmation needed");
+    expect(r.content[0].text).toContain("result window has already closed");
   });
 
   it("still requires authorization for a subject outside the recorded scope", async () => {
