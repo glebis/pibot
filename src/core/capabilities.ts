@@ -40,6 +40,7 @@ import type { CommitmentPluginEngine } from "../plugins/commitment-plugin.js";
 import { commitmentPlugin } from "../plugins/commitment-plugin.js";
 import { researchIntakePlugin } from "../plugins/research-intake-plugin.js";
 import { digestPlugin } from "../plugins/digest-plugin.js";
+import { MAX_SLICES_PER_MESSAGE, PACKET_FILE, WEEKLY_REVIEW_DIR, weeklyReviewPlugin } from "../plugins/weekly-review-plugin.js";
 import { linkTriageConfig, linkTriagePlugin } from "../plugins/link-triage-plugin.js";
 import { EventLog } from "./events.js";
 import type { IntakeStore } from "./research-intake.js";
@@ -79,6 +80,10 @@ export interface CapabilityContext {
   };
   /** global STT custom-vocabulary store (bot-wide data dir) */
   dictionary?: {
+    dataDir: string;
+  };
+  /** weekly salience review: the bot-wide data dir holding weekly-review/current.json */
+  weeklyReview?: {
     dataDir: string;
   };
   /** measurable commitment loop (proactive pilot) — present when the engine is wired */
@@ -212,6 +217,12 @@ export const CAPABILITY_REGISTRY: readonly CapabilityDefinition[] = [
     id: "digest", defaultEnabled: false, tools: ["digest_verdict", "digest_late_result", "digest_scope_check"],
     prompt: "digest_verdict decides the daily research-digest verdict from what actually happened to each subject's search, and returns the exact wording to report; digest_late_result folds a late completion into the verdict already reported without searching anything again; digest_scope_check says whether a research scope question still needs the owner or whether the scope is blocked. THIN means every subject was searched and nothing qualified — a search that is still running, is waiting on the owner, was deferred, or failed is PARTIAL/UNAVAILABLE and must never be reported as a thin day. Call digest_verdict right before reporting a digest, with one entry per active subject, and pass the scheduled occurrence's contract (workflowId, scope, exclusions, cutoffAt, timeZone) so the authorized scope, exclusions and cutoff survive a timeout or a late reply; call digest_late_result when a digest search answers after you already reported, with the SAME contract; call digest_scope_check before asking the owner to confirm a scope the schedule already authorizes. A subject the owner explicitly excluded is forbidden for that occurrence: stop before searching it and never describe it as authorized.",
     create: (ctx) => digestPlugin({ agentId: ctx.agent.id, agentDir: ctx.agent.dir }),
+  },
+  {
+    id: "weekly-review", defaultEnabled: false, tools: ["weekly_slice_today", "weekly_answer_record"],
+    prompt: `weekly_slice_today returns the owner's weekly salience review for today — the facts-only packet built once a week by a MacBook job — plus at most one earlier unanswered slice of the same week, never more than ${MAX_SLICES_PER_MESSAGE} slices in one message. weekly_answer_record logs the owner's answer for one slice; it is idempotent per (week, day) and never applies a decision. Workflow when a scheduled weekly-review turn fires: call weekly_slice_today ONCE; if it says "none" (weekend, stale packet, already answered, or no slice) stay completely silent — do not compose a message. Otherwise render the returned slice(s): at most 8 fact lines each plus the slice's question, then ask through ask_user with the slice's options plus "skip"; free-text answers are allowed. Record each answer with weekly_answer_record using the slice's weekday. Send at most one weekly-review message per day. Never apply decisions here (no archiving, trail moves, focus edits) — you only ask and log.`,
+    available: (ctx) => Boolean(ctx.weeklyReview && fs.existsSync(path.join(ctx.weeklyReview.dataDir, WEEKLY_REVIEW_DIR, PACKET_FILE))),
+    create: (ctx) => weeklyReviewPlugin({ dataDir: ctx.weeklyReview!.dataDir }),
   },
   {
     id: "memory", defaultEnabled: true, tools: ["memory_save", "memory_recall"],

@@ -31,7 +31,11 @@ The host process (`src/`) runs a **scheduler** (JSON-backed timer wheel with sno
 }
 ```
 
-Available ids are `avatar`, `speech`, `scheduler`, `memory`, `calendar-read`, `calendar-write`, `gmail-read`, `linear`, `skills`, `knowledge`, `agent-comms`, `questions`, `link-triage`, `attend`, `telegram-responder`, `delegate`, `herdr`, `acp`, `developer`, and `remote-workshop`. Avatar, Calendar, and Linear mutations require owner confirmation. Dependencies are loaded and advertised only when available. Ordinary agents receive no generic filesystem tools by default; `tools` is an explicit SDK/custom-tool allowlist and `capabilities` controls host plugins.
+Available ids are `avatar`, `speech`, `scheduler`, `memory`, `calendar-read`, `calendar-write`, `gmail-read`, `linear`, `skills`, `knowledge`, `agent-comms`, `questions`, `weekly-review`, `link-triage`, `attend`, `telegram-responder`, `delegate`, `herdr`, `acp`, `developer`, and `remote-workshop`. Avatar, Calendar, and Linear mutations require owner confirmation. Dependencies are loaded and advertised only when available. Ordinary agents receive no generic filesystem tools by default; `tools` is an explicit SDK/custom-tool allowlist and `capabilities` controls host plugins.
+
+### Weekly review
+
+The `weekly-review` capability is an opt-in, per-agent reader for the owner's weekly salience review. A separate job writes a facts-only packet to `$PIBOT_DATA_DIR/weekly-review/current.json`; PiBot never builds it and never applies a decision. `weekly_slice_today` returns the slice for today's weekday in the owner timezone (Europe/Berlin) plus at most one earlier unanswered slice of the same week — and `"none"` on weekends, when the packet is older than 8 days, or when today's slice is already answered. `weekly_answer_record` appends one JSON line per answered day to `$PIBOT_DATA_DIR/weekly-review/answers-<week>.jsonl` and is idempotent per (week, day): a second record for the same day is refused, not duplicated. The capability is advertised only while `current.json` exists. Drive it from a Mon–Fri morning schedule so the agent asks through `ask_user` and logs the answer; see `docs/2026-11-29-weekly-review-capability-handoff.md` for the `agent.json` snippet and schedule setup.
 
 ### Jev link triage (shadow mode)
 
