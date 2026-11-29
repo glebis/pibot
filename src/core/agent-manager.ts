@@ -315,6 +315,7 @@ export class AgentManager {
       comms,
       telegramSend,
       dictionary: { dataDir: this.dataDir },
+      weeklyReview: { dataDir: this.dataDir },
       commitments: this.commitments,
       intake: this.intake,
       tasks: this.tasks,
