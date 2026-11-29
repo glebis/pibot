@@ -1331,7 +1331,7 @@ export class TelegramTransport implements Transport {
         throw e;
       }
       await this.settleIncoming(chatId);
-      this.recordCardMessage(chatId, sentId, Boolean(opts.card));
+      this.recordCardMessage(chatId, sentId, Boolean(opts.card) && !opts.card?.persistent);
       await this.sweepStaleCards(chatId);
       this.deliveries.markDelivered(claim.id, sentId);
       // delivery receipt for task records (bd pibot-zy70), destination-aware (bd pibot-cida);

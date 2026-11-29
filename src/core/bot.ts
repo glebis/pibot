@@ -28,6 +28,7 @@ import { LabPublicationSync } from "./lab-publication.js";
 import { LabCompanion, labContactLinks, labMenu } from "./lab-companion.js";
 import { TelegramTransport } from "../transports/telegram.js";
 import { attendCli } from "../plugins/attend-plugin.js";
+import { FOLLOWUP_PREFIX, followupsConfig, handleFollowupTap, scriptRunner, startFollowupsLoop, type RunScript } from "./meeting-followups.js";
 import { createCommandHandler, evolutionReviewCard, type CommandContext } from "./commands.js";
 import { classifyTaskReply, isTaskLike, taskAckLine, taskAcksEnabled } from "./task-acks.js";
 import type { AgentManager, LoadedAgent, SessionInventory } from "./agent-manager.js";
@@ -266,6 +267,8 @@ export class PiBot implements HeartbeatHost {
   private labPublication?: LabPublicationSync;
   private labTickRunning = false;
   private labTimer?: ReturnType<typeof setInterval>;
+  private followupsTimer?: ReturnType<typeof setInterval>;
+  private followupsRun?: RunScript;
 
   private labFor(t: Transport): LabCompanion | undefined {
     if (t.name !== "telegram:lab" || t.boundAgentId !== "lab") return;
@@ -1143,10 +1146,30 @@ export class PiBot implements HeartbeatHost {
       }, 60_000);
       this.labTimer.unref();
     }
+    this.startFollowups();
     console.log(`[pibot] running · agents: ${this.deps.agents.list().map((a) => a.id).join(", ")} · transport: ${[...this.transports.keys()].join("+")}`);
     this.replayOfflineQuestionAnswers();
     await this.recoverOwedDeliveries();
     this.resolveStarted?.();
+  }
+
+  /** Owner DM for meeting follow-ups: the first numeric allowlisted chat (TELEGRAM_ALLOWED_CHATS). */
+  private followupsChat(): string | undefined {
+    return this.deps.config.allowedChats.find((c) => /^[1-9]\d*$/.test(String(c)));
+  }
+
+  /** Meeting follow-up cards through one agent's own bot (default focuscoach); see meeting-followups.ts. */
+  private startFollowups(): void {
+    const cfg = followupsConfig();
+    const chatId = this.followupsChat();
+    const t = cfg && this.transports.get(`telegram:${cfg.agentId}`);
+    if (!cfg || !chatId || !t) {
+      if (cfg) console.log(`[followups] off: ${!chatId ? "no owner chat" : `no transport telegram:${cfg.agentId}`}`);
+      return;
+    }
+    this.followupsRun = scriptRunner(cfg);
+    this.followupsTimer = startFollowupsLoop(this.followupsRun, (opts) => t.push(chatId, opts), chatId);
+    console.log(`[followups] on: telegram:${cfg.agentId} → owner DM`);
   }
 
   /** Resolves once start() has armed transports and engines. Durable-task resume waits
@@ -1159,6 +1182,8 @@ export class PiBot implements HeartbeatHost {
   async stop(): Promise<void> {
     if (this.labTimer) clearInterval(this.labTimer);
     this.labTimer = undefined;
+    if (this.followupsTimer) clearInterval(this.followupsTimer);
+    this.followupsTimer = undefined;
     this.coalescer?.dispose();
     for (const t of this.transports.values()) {
       try {
@@ -2558,6 +2583,12 @@ export class PiBot implements HeartbeatHost {
 
   /** Returns a short toast string for Telegram callback feedback */
   async handleAction(t: Transport, chatId: string, action: string): Promise<string | void> {
+    if (action.startsWith(FOLLOWUP_PREFIX)) {
+      const cfg = followupsConfig();
+      // owner DM on the follow-ups agent's own bot only; the transport already passed its allowlist
+      if (!cfg || !this.followupsRun || t.name !== `telegram:${cfg.agentId}` || chatId !== this.followupsChat()) return "Not available here.";
+      return handleFollowupTap(this.followupsRun, (opts) => t.push(chatId, opts), action);
+    }
     if(action.startsWith('usack:')) {
       const chatKey=this.chatKey(t,chatId);
       if(!this.voiceBindings().some(b=>b.chatKey===chatKey))return 'This reminder is no longer available.';

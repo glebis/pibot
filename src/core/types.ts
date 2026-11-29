@@ -119,6 +119,8 @@ export interface Card {
   columns?: 1 | 2;
   text: string;
   buttons: CardButton[];
+  /** Keep the buttons past the stale-card sweep (decision cards that may be answered days later). */
+  persistent?: boolean;
 }
 
 export interface PushOptions {
