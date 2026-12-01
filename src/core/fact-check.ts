@@ -4,7 +4,7 @@
 // It never judges prose certainty; labels (source claim / verified fact / hypothesis) stay
 // with the synthesis itself — this module's job is that no arithmetic lie survives untouched.
 
-import { findExplicitDates, type ExplicitDate } from "./deadline.js";
+import { calendarDayNumber, findExplicitDates, type ExplicitDate } from "./deadline.js";
 
 export interface FactCheck {
   /** number of machine-checkable claims found */
@@ -217,5 +217,92 @@ export function scanRelativeDateClaims(
     verdict(check, `${claim} → ${assoc.date.raw}`, assoc.date.daysFromNow === assoc.offset);
   }
 
+  return check;
+}
+
+// ─── Anchored age of dated sources (bd pibot-wr9m, the Nov 28 case) ──────────
+//
+// On Nov 28 the bot called its Nov 18–19 sources "three days old": the label was internally
+// inconsistent with the calendar (10/9 days), while the dates themselves may have been fine.
+// This is the NARROW companion to scanRelativeDateClaims for a research result that states an
+// explicit as-of date, names one or more dated sources, and labels their age. It never infers
+// a publication date or applies a timezone policy the text does not state.
+
+/** "as of DATE" / "по состоянию на DATE" — the reliable anchor an age is judged against. */
+const AS_OF_RE = /(?:^|[\s(\[])(?:as\s+of|по\s+состоянию\s+на|на)\s*:?\s*/giu;
+/** A stated age: "N days old" / "N-day-old", digits or a small spelled number (one..twelve). */
+const AGE_NUMBER = String.raw`(\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)`;
+const AGE_LABEL_RE = new RegExp(String.raw`(?<![\p{L}\p{N}])${AGE_NUMBER}[\s-]*(?:days?|дн(?:я|ей|я)?)(?:\s+old|\s+назад)?(?![\p{L}\p{N}])`, "giu");
+const WORD_NUMBERS: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12 };
+function ageNumber(token: string): number {
+  const key = token.toLowerCase();
+  return Number.isFinite(Number(key)) ? Number(key) : (WORD_NUMBERS[key] ?? NaN);
+}
+
+export interface AnchoredAgeClaim {
+  /** dayNumber of the as-of anchor */
+  asOfDay: number;
+  /** stated ages found ("3 days old" → 3) */
+  statedAges: number[];
+  /** calendar ages of the named source dates, in days before the anchor */
+  sourceAges: number[];
+}
+
+/**
+ * The anchored-age claim a clause actually STATES, or undefined when it does not state one
+ * unambiguously: exactly one explicit date anchors the clause ("as of …"), at least one other
+ * explicit date names a source, and at least one numeric age label is present. Anything less is
+ * skipped rather than guessed — over-parsing ambiguous prose would accuse correct results.
+ */
+export function anchoredAgeClaim(
+  segment: string,
+  opts: { now?: number | Date; timeZone?: string } = {},
+): AnchoredAgeClaim | undefined {
+  const asOfMatches = [...segment.matchAll(AS_OF_RE)];
+  if (asOfMatches.length !== 1) return undefined;
+  const dates = findExplicitDates(segment, opts);
+  if (dates.length < 2) return undefined;
+  // The anchor is the explicit date that immediately follows the "as of" phrase.
+  const asOfEnd = (asOfMatches[0].index ?? 0) + asOfMatches[0][0].length;
+  const anchor = dates.find((d) => d.index >= asOfEnd && d.index - asOfEnd <= 24);
+  if (!anchor) return undefined;
+  const sources = dates.filter((d) => d !== anchor && Math.abs(d.daysFromNow) <= 3660);
+  if (!sources.length) return undefined;
+  const statedAges = [...segment.matchAll(AGE_LABEL_RE)]
+    .map((m) => ageNumber(m[1]))
+    .filter((n) => Number.isFinite(n) && n >= 0 && n <= 366);
+  if (!statedAges.length) return undefined;
+  // anchor.daysFromNow is relative to `now`; derive the absolute day so source ages are
+  // independent of the machine clock and depend only on the dates the text names.
+  const todayDay = dayNumberOf(opts.now, opts);
+  const asOfDay = todayDay + anchor.daysFromNow;
+  const sourceAges = sources.map((d) => asOfDay - (todayDay + d.daysFromNow));
+  return { asOfDay, statedAges, sourceAges };
+}
+
+/** dayNumber of `now` in the resolved timezone (reuses deadline.ts's tz-aware parts). */
+function dayNumberOf(now: number | Date | undefined, opts: { timeZone?: string }): number {
+  const ms = typeof now === "number" ? now : now instanceof Date ? now.getTime() : Date.now();
+  return calendarDayNumber(ms, opts.timeZone);
+}
+
+/**
+ * Verify an anchored age claim: every named source's real age must be among the stated ages.
+ * A source date in the FUTURE of the anchor, or a stated age that no named source matches makes
+ * the claim inconsistent. Returns the check shape shared with the other fact checks.
+ */
+export function scanAnchoredAgeClaims(
+  text: string,
+  opts: { now?: number | Date; timeZone?: string } = {},
+): FactCheck {
+  const check = makeCheck();
+  if (!text) return check;
+  for (const segment of splitClauses(text)) {
+    const claim = anchoredAgeClaim(segment, opts);
+    if (!claim) continue;
+    const ok = claim.sourceAges.length > 0
+      && claim.sourceAges.every((age) => age >= 0 && claim.statedAges.includes(age));
+    verdict(check, `${segment.trim().slice(0, 140)} → sources ${claim.sourceAges.map((a) => `${a}d`).join(", ")}`, ok);
+  }
   return check;
 }

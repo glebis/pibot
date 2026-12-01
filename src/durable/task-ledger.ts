@@ -17,7 +17,7 @@ import { openNodeJsonlStorage } from "@earendil-works/pi-durable/storage/jsonl/n
 import { lockStorageDir, type StorageLock } from "./storage-lock.js";
 import path from "node:path";
 import { truncate } from "../core/util.js";
-import { scanNumericClaims } from "../core/fact-check.js";
+import { scanAnchoredAgeClaims, scanNumericClaims } from "../core/fact-check.js";
 import { correctRelativeDateClaims } from "../core/relative-date-guard.js";
 import { extractArtifactRefs } from "../core/task-reconcile.js";
 
@@ -870,6 +870,13 @@ export async function openTaskLedger(opts: { runner: TaskRunner; storageDir?: st
         const factCheck = ok ? scanNumericClaims(text) : { checked: 0, inconsistent: 0, failures: [] as string[] };
         if (factCheck.inconsistent > 0) {
           text += `\n\n⚠️ fact-check: ${factCheck.inconsistent} of ${factCheck.checked} numeric claim(s) inconsistent — e.g. "${truncate(factCheck.failures[0], 80)}"`;
+        }
+        // Anchored age of dated sources (bd pibot-wr9m, the Nov 28 case): only when the result
+        // states one explicit as-of date, names dated sources AND labels their age. Ambiguous
+        // prose is skipped, never guessed; the warning flags the label, not the dates' truth.
+        const ageCheck = ok ? scanAnchoredAgeClaims(text, { now: now() }) : { checked: 0, inconsistent: 0, failures: [] as string[] };
+        if (ageCheck.inconsistent > 0) {
+          text += `\n\n⚠️ age-check: ${ageCheck.inconsistent} of ${ageCheck.checked} anchored age claim(s) disagree with the calendar — e.g. "${truncate(ageCheck.failures[0], 100)}"`;
         }
         // Disclose the cap instead of silently cutting a long result (bd pibot-wcp0): a
         // consumer that cannot see truncation asks for ad hoc remainder slices.

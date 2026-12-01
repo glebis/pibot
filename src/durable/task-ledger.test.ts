@@ -577,6 +577,33 @@ describe("durable task ledger", () => {
       expect(done!.result).not.toMatch(/\btoday\b/);
       expect(done!.dateCheck).toMatchObject({ inconsistent: 1, corrected: true });
 
+      // bd pibot-wr9m: an anchored age that disagrees with the calendar is flagged, not silently
+      // delivered. Nov 28 with Nov 18/19 sources is 10/9 days, not the stated "three days old".
+      const NOV28 = Date.UTC(2026, 10, 28, 9, 0);
+      {
+        const { r: aged, notes: agedNotes } = runner(async () =>
+          "As of 2026-11-28, the Nov 18 and Nov 19 sources are three days old.");
+        const agedLedger = await openTaskLedger({ runner: aged, now: () => NOV28 });
+        try {
+          const at = await agedLedger.start(input);
+          const out = await until(() => agedLedger.get(at.id), (e) => e?.status === "done");
+          expect(out!.result).toContain("age-check");
+          expect(out!.result).toContain("10d, 9d");
+          await until(async () => agedNotes.length, (n) => n === 1);
+          expect(agedNotes[0]).toContain("age-check");
+        } finally { await agedLedger.close(); }
+      }
+      {
+        // a correct age label produces no warning at all
+        const { r: correct } = runner(async () => "As of 2026-11-28, the Nov 18 source is 10 days old.");
+        const ok2 = await openTaskLedger({ runner: correct, now: () => NOV28 });
+        try {
+          const at = await ok2.start(input);
+          const out = await until(() => ok2.get(at.id), (e) => e?.status === "done");
+          expect(out!.result).not.toContain("age-check");
+        } finally { await ok2.close(); }
+      }
+
       // a claim that agrees with the calendar is left alone (no dateCheck at all)
       const { r: ok } = runner(async () => "The deadline is in 7 days, November 2.");
       const ledger2 = await openTaskLedger({ runner: ok, now: () => OCT26 });

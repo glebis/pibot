@@ -99,6 +99,11 @@ export function dayNumber(p: LocalDateParts): number {
   return Math.round(Date.UTC(p.year, p.month - 1, p.day) / DAY_MS);
 }
 
+/** Days since the epoch for the calendar date of `ms` in `timeZone` (the tz-aware companion to dayNumber). */
+export function calendarDayNumber(ms: number, timeZone?: string): number {
+  return dayNumber(localDateParts(ms, timeZone));
+}
+
 function validParts(y: number, m: number, d: number): boolean {
   if (m < 1 || m > 12 || d < 1 || d > 31) return false;
   const date = new Date(Date.UTC(y, m - 1, d));

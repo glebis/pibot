@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { scanNumericClaims, scanRelativeDateClaims } from "./fact-check.js";
+import { anchoredAgeClaim, scanAnchoredAgeClaims, scanNumericClaims, scanRelativeDateClaims } from "./fact-check.js";
 
 const BERLIN = "Europe/Berlin";
 const OCT26 = Date.UTC(2026, 9, 26, 7, 32); // 2026-10-26 08:32 Europe/Berlin (CET = UTC+1) — the observed moment
@@ -174,5 +174,58 @@ describe("scanRelativeDateClaims — ambiguous associations are left unjudged (b
   it("still judges the unambiguous single-date case", () => {
     expect(scanRelativeDateClaims("Tomorrow is October 27.", { now: OCT26, timeZone: BERLIN })).toMatchObject({ checked: 1, inconsistent: 0 });
     expect(scanRelativeDateClaims("Tomorrow is November 3.", { now: OCT26, timeZone: BERLIN })).toMatchObject({ checked: 1, inconsistent: 1 });
+  });
+});
+// bd pibot-wr9m, the Nov 28 case: sources dated Nov 18–19 were called "three days old" as of
+// Nov 28 (10 and 9 calendar days). The dates were not externally verified — only the internal
+// label is checked, and only when the text states an explicit as-of anchor.
+describe("anchored age of dated sources (bd pibot-wr9m)", () => {
+  const NOV28 = Date.UTC(2026, 10, 28, 9, 0); // 2026-11-28 10:00 Europe/Berlin
+
+  it("detects 'three days old' against Nov 18/19 sources anchored at Nov 28", () => {
+    const text = "As of 2026-11-28, the Nov 18 and Nov 19 sources are three days old.";
+    const check = scanAnchoredAgeClaims(text, { now: NOV28, timeZone: BERLIN });
+    expect(check).toMatchObject({ checked: 1, inconsistent: 1 });
+    expect(check.failures[0]).toContain("three days old");
+    expect(check.failures[0]).toContain("10d, 9d");
+  });
+
+  it("reports the real 10/9-day ages in the claim (not 3) via the association", () => {
+    const claim = anchoredAgeClaim("As of 2026-11-28, the Nov 18 and Nov 19 sources are three days old.", { now: NOV28, timeZone: BERLIN });
+    expect(claim?.statedAges).toEqual([3]);
+    expect(claim?.sourceAges.sort((a, b) => a - b)).toEqual([9, 10]);
+  });
+
+  it("accepts a correct age label", () => {
+    const text = "As of 2026-11-28, the Nov 18 source is 10 days old.";
+    expect(scanAnchoredAgeClaims(text, { now: NOV28, timeZone: BERLIN })).toMatchObject({ checked: 1, inconsistent: 0 });
+  });
+
+  it("accepts a list whose every source age is among the stated ages", () => {
+    const text = "As of 2026-11-28, sources from 2026-11-27 (1 day old) and 2026-11-21 (7 days old) are cited.";
+    expect(scanAnchoredAgeClaims(text, { now: NOV28, timeZone: BERLIN })).toMatchObject({ checked: 1, inconsistent: 0 });
+  });
+
+  it("skips prose without an explicit as-of anchor (never guesses the anchor)", () => {
+    expect(scanAnchoredAgeClaims("The Nov 18 sources are three days old.", { now: NOV28, timeZone: BERLIN })).toMatchObject({ checked: 0 });
+    expect(scanAnchoredAgeClaims("Sources from Nov 18–19 look recent.", { now: NOV28, timeZone: BERLIN })).toMatchObject({ checked: 0 });
+  });
+
+  it("skips a clause with no stated age label", () => {
+    expect(scanAnchoredAgeClaims("As of 2026-11-28, the Nov 18 and Nov 19 sources are recent.", { now: NOV28, timeZone: BERLIN })).toMatchObject({ checked: 0 });
+  });
+
+  it("skips an ambiguous clause with several as-of anchors", () => {
+    expect(scanAnchoredAgeClaims("As of 2026-11-28 and as of 2026-11-01, sources from 2026-11-18 are three days old.", { now: NOV28, timeZone: BERLIN })).toMatchObject({ checked: 0 });
+  });
+
+  it("does not treat a bare relative date claim as an anchored-age claim (separate concern)", () => {
+    // "today, November 2" is handled by scanRelativeDateClaims; it must not double-count here.
+    expect(scanAnchoredAgeClaims("The deadline is today, November 2.", { now: OCT26, timeZone: BERLIN })).toMatchObject({ checked: 0 });
+  });
+
+  it("treats a source dated after the anchor as inconsistent, not negative", () => {
+    const text = "As of 2026-11-18, a source dated 2026-11-20 is 2 days old.";
+    expect(scanAnchoredAgeClaims(text, { now: NOV28, timeZone: BERLIN })).toMatchObject({ checked: 1, inconsistent: 1 });
   });
 });
