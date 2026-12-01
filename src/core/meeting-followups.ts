@@ -137,6 +137,6 @@ export function startFollowupsLoop(run: RunScript, push: Push, chatId: string): 
   };
   const timer = setInterval(() => void tick(), 60_000);
   timer.unref();
-  void tick();
+  setTimeout(() => void tick(), 15_000).unref(); // first pass once sub-bots are up
   return timer;
 }

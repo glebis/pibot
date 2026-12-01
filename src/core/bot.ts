@@ -1162,14 +1162,20 @@ export class PiBot implements HeartbeatHost {
   private startFollowups(): void {
     const cfg = followupsConfig();
     const chatId = this.followupsChat();
-    const t = cfg && this.transports.get(`telegram:${cfg.agentId}`);
-    if (!cfg || !chatId || !t) {
-      if (cfg) console.log(`[followups] off: ${!chatId ? "no owner chat" : `no transport telegram:${cfg.agentId}`}`);
+    if (!cfg || !chatId) {
+      if (cfg) console.log("[followups] off: no owner chat");
       return;
     }
+    // Sub-bot transports are wired AFTER start() returns, so resolve the agent's bot per push;
+    // until it exists a tick fails quietly and the outbox waits for the next minute.
+    const name = `telegram:${cfg.agentId}`;
     this.followupsRun = scriptRunner(cfg);
-    this.followupsTimer = startFollowupsLoop(this.followupsRun, (opts) => t.push(chatId, opts), chatId);
-    console.log(`[followups] on: telegram:${cfg.agentId} → owner DM`);
+    this.followupsTimer = startFollowupsLoop(this.followupsRun, async (opts) => {
+      const t = this.transports.get(name);
+      if (!t) throw new Error(`no transport ${name} yet`);
+      return t.push(chatId, opts);
+    }, chatId);
+    console.log(`[followups] on: ${name} → owner DM`);
   }
 
   /** Resolves once start() has armed transports and engines. Durable-task resume waits
