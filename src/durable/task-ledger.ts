@@ -393,14 +393,20 @@ export function ownerReport(head: string, text: string): string {
 
   const kept: string[] = [];
   let used = 0;
+  let shortened = false;
   for (const line of body0) {
     if (kept.length >= lineCap) break;
     const room = OWNER_BODY_BUDGET - used;
     if (room <= 0) break;
-    kept.push(line.length > room ? ownerSafeCut(line, room) : line);
+    if (line.length > room) {
+      kept.push(ownerSafeCut(line, room));
+      shortened = true;
+    } else {
+      kept.push(line);
+    }
     used += Math.min(line.length, room) + 1;
   }
-  const truncated = kept.length < body0.length;
+  const truncated = kept.length < body0.length || shortened;
 
   // Surface references that the head lines did not already carry (a link below the cut stays
   // actionable). Refs are whole or omitted; the per-line cap never splits one.
