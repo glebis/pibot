@@ -77,6 +77,64 @@ describe("weekly-review plugin", () => {
     expect(tools.has("weekly_answer_record")).toBe(true);
     expect(Value.Check(tools.get("weekly_answer_record")!.parameters, { day: "Mon", answer: "Keep" })).toBe(true);
     expect(Value.Check(tools.get("weekly_answer_record")!.parameters, { answer: "Keep" })).toBe(false);
+    // bd pibot-86e1: the diagnostic argument is optional and boolean
+    expect(Value.Check(tools.get("weekly_slice_today")!.parameters, {})).toBe(true);
+    expect(Value.Check(tools.get("weekly_slice_today")!.parameters, { explain: true })).toBe(true);
+    expect(Value.Check(tools.get("weekly_slice_today")!.parameters, { explain: "yes" })).toBe(false);
+  });
+
+  // bd pibot-86e1: an explicit diagnostic request names the reason; the default stays literal "none".
+  describe("explicit diagnostic (#86e1)", () => {
+    it("keeps the default 'none' literal for every none branch (unchanged contract)", async () => {
+      writePacket(packet());
+      nowMs = berlin("2026-12-05T09:30:00+01:00"); // Saturday
+      expect((await call("weekly_slice_today")).content[0].text).toBe("none");
+      expect((await call("weekly_slice_today", { explain: false })).content[0].text).toBe("none");
+    });
+
+    it("names weekend, stale, already-answered and no-slice reasons when asked to explain", async () => {
+      writePacket(packet());
+      nowMs = berlin("2026-12-05T09:30:00+01:00"); // Saturday
+      expect((await call("weekly_slice_today", { explain: true })).content[0].text).toBe("none — reason: weekend");
+
+      nowMs = berlin("2026-11-30T09:30:00+01:00");
+      writePacket(packet({ generated: "2026-11-20T21:14" }));
+      expect((await call("weekly_slice_today", { explain: true })).content[0].text).toBe("none — reason: stale");
+
+      writePacket(packet());
+      await call("weekly_answer_record", { day: "Mon", answer: "Keep" });
+      expect((await call("weekly_slice_today", { explain: true })).content[0].text).toBe("none — reason: already-answered");
+
+      writePacket(packet({ slices: [{ day: "Mon", title: "Only", facts: [], list: [], question: "q?", options: ["a", "b"] }] }));
+      nowMs = berlin("2026-12-01T09:30:00+01:00"); // Tuesday, no Tue slice
+      expect((await call("weekly_slice_today", { explain: true })).content[0].text).toBe("none — reason: no-slice");
+    });
+
+    it("keeps the missing/malformed distinction identical with or without explain", async () => {
+      const missing = await call("weekly_slice_today", { explain: true });
+      expect(missing.details).toMatchObject({ ok: false, reason: "packet-missing" });
+      expect(missing.content[0].text).toContain("not found");
+      writePacket("{ not json");
+      const malformed = await call("weekly_slice_today", { explain: true });
+      expect(malformed.details).toMatchObject({ ok: false, reason: "packet-malformed" });
+      expect(malformed.content[0].text).toContain("malformed");
+    });
+
+    it("does not mutate the answer log while diagnosing", async () => {
+      writePacket(packet());
+      await call("weekly_answer_record", { day: "Mon", answer: "Keep" });
+      const before = fs.readFileSync(answersFile(), "utf8");
+      await call("weekly_slice_today", { explain: true });
+      expect(fs.readFileSync(answersFile(), "utf8")).toBe(before);
+    });
+
+    it("slices are unaffected by explain — a returned slice is identical text", async () => {
+      writePacket(packet());
+      const plain = await call("weekly_slice_today");
+      const explained = await call("weekly_slice_today", { explain: true });
+      expect(explained.content[0].text).toBe(plain.content[0].text);
+      expect(explained.details.slices).toEqual(plain.details.slices);
+    });
   });
 
   it("returns Monday's slice on a Monday morning in the owner timezone", async () => {

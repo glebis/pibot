@@ -213,9 +213,18 @@ export function weeklyReviewPlugin(deps: WeeklyReviewPluginDeps): InlineExtensio
           `Returns "none" on weekends, when the packet is more than ${MAX_PACKET_AGE_DAYS} days old, when today's slice is already answered, or when there is no slice for today.`,
           `Present a returned slice's facts (at most ${MAX_FACT_LINES} lines) and its question, ask the question through ask_user with the slice's options plus "skip", and then record the answer with weekly_answer_record.`,
           `Never send more than one weekly-review message per day. If it says "none", stay silent.`,
+          `Pass explain:true ONLY when the owner explicitly asks to diagnose the weekly review; it names the reason a normal "none" stays silent about. Never use it for the scheduled turn.`,
         ].join(" "),
-        parameters: Type.Object({}),
-        async execute(): Promise<{ content: Array<{ type: "text"; text: string }>; details: SliceTodayDetails }> {
+        parameters: Type.Object({
+          /** bd pibot-86e1: owner-facing diagnostic ONLY. When true, a "none" result carries the
+           *  structured reason in model-visible text. Default (absent) keeps literal "none". */
+          explain: Type.Optional(Type.Boolean({ description: "Return WHY the result is none (weekend/stale/already-answered/no-slice, or packet missing/malformed) instead of a bare \"none\". Use only when the owner explicitly asks to diagnose the weekly review; never for the scheduled turn." })),
+        }),
+        async execute(_toolCallId, params): Promise<{ content: Array<{ type: "text"; text: string }>; details: SliceTodayDetails }> {
+          const explain = params?.explain === true;
+          // A plain none either stays the literal "none" (normal schedule consumption) or, for an
+          // explicit diagnostic request, states the same structured reason the details already carry.
+          const noneText = (reason: string): string => (explain ? `none — reason: ${reason}` : "none");
           const loaded = readPacket(deps.dataDir);
           if ("reason" in loaded) {
             if (loaded.reason === "packet-missing") {
@@ -233,7 +242,7 @@ export function weeklyReviewPlugin(deps: WeeklyReviewPluginDeps): InlineExtensio
           const { name, todayNumber } = localWeekday(now(), timeZone);
 
           const none = (reason: "weekend" | "stale" | "already-answered" | "no-slice"): { content: Array<{ type: "text"; text: string }>; details: SliceTodayDetails } => ({
-            content: [{ type: "text", text: "none" }],
+            content: [{ type: "text", text: noneText(reason) }],
             details: { ok: true, week: packet.week, slices: [], reason },
           });
 
