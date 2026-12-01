@@ -8,6 +8,7 @@ import type { InlineKeyboardButton } from "grammy/types";
 import type { Card, DeliveryReceipt, IncomingMedia, PushOptions, ReplyContext, Transport } from "../core/types.js";
 import { truncate } from "../core/util.js";
 import { extractWidgetQuery } from "../core/widgets.js";
+import { uploadMetadata, probeVideoGeometry, type MediaProbe } from "../core/media-geometry.js";
 import { DeliveryLedger, type DeliveryRow } from "../core/delivery-ledger.js";
 
 const TG_LIMIT = 4000;
@@ -508,6 +509,7 @@ export class TelegramTransport implements Transport {
   /** Bot API 10.4 widget_query bridge — the transport carries the raw request; core owns policy. */
   private onWidgetQueryCb: ((q: import("../core/widgets.js").WidgetQueryEvent) => Promise<void>) | null = null;
   private duplicateGuard = new TelegramDuplicateGuard();
+  private probeVideo: (filePath: string) => Promise<MediaProbe>;
   /**
    * Durable record of every outbound push (bd pibot-qy88): survives a restart, so
    * an owed message is replayable and a delivered dedupeKey stays suppressed.
@@ -539,6 +541,10 @@ export class TelegramTransport implements Transport {
     coordinatorIngress?: DurableTelegramIngress;
     /** JSON file for the durable delivery ledger; omitted = in-memory only. */
     deliveryLedgerPath?: string;
+    /** Local-video geometry probe (defaults to ffprobe). Injected in tests; production probes the
+     *  ACTUAL upload file so the advertised width/height/duration/rotation are measured, not assumed
+     *  (bd pibot-0xpf.10). */
+    probeVideo?: (filePath: string) => Promise<MediaProbe>;
   } = {}) {
     this.deliveries = new DeliveryLedger(opts.deliveryLedgerPath ? { file: opts.deliveryLedgerPath } : {});
     this.bot = new Bot(token);
@@ -561,6 +567,7 @@ export class TelegramTransport implements Transport {
     this.boundAgentId = opts.boundAgentId;
     this.mediaDir = opts.mediaDir ?? "";
     this.reactions = opts.reactions ?? true;
+    this.probeVideo = opts.probeVideo ?? probeVideoGeometry;
     this.cardTtlMs = Number(process.env.PIBOT_CARD_TTL_MS || 600_000);
 
     this.bot.on("message:text", async (ctx: Context) => {
@@ -694,10 +701,39 @@ export class TelegramTransport implements Transport {
       }
       if (/\.mp4$/.test(lower)) {
         // Preserve the response-derived medium/receipt; never silently downgrade a rejected video.
-        return this.receiptFor(chatId, await this.sendTelegram(chatId, () => this.bot.api.sendVideo(chatId, new InputFile(local), { supports_streaming: true })));
+        const videoExtra = await this.videoUploadExtra(local);
+        return this.receiptFor(chatId, await this.sendTelegram(chatId, () => this.bot.api.sendVideo(chatId, new InputFile(local), videoExtra)));
       }
       return this.receiptFor(chatId, await this.sendTelegram(chatId, () => this.bot.api.sendDocument(chatId, new InputFile(local))));
     });
+  }
+
+  /**
+   * Measured metadata for a local MP4 upload (bd pibot-0xpf.10). The advertised width/height/
+   * duration/rotation come from probing the ACTUAL file being uploaded — never from the sender's
+   * claim. A probe that cannot produce usable geometry logs an honest reason and falls back to
+   * streaming only: an unsupported/malformed clip must not fail an ordinary upload, and passing
+   * bogus 1×1/0 metadata would be worse than passing none. A rejected video is still never
+   * downgraded to a document.
+   */
+  private async videoUploadExtra(filePath: string): Promise<{ supports_streaming: boolean; width?: number; height?: number; duration?: number }> {
+    try {
+      const probe = await this.probeVideo(filePath);
+      const meta = uploadMetadata(probe);
+      const extra: { supports_streaming: boolean; width: number; height: number; duration: number } = {
+        supports_streaming: true,
+        width: meta.width,
+        height: meta.height,
+        // Bot API takes whole seconds; a sub-second clip must not round to a 0 placeholder.
+        duration: Math.max(1, Math.round(meta.durationSec)),
+      };
+      // Telegram has no rotation field on sendVideo; a rotated source is advertised at its
+      // display geometry (the swapped box above), so the clip is neither cropped nor stretched.
+      return extra;
+    } catch (e) {
+      console.warn(`[telegram] video probe failed for ${path.basename(filePath)} — sending with streaming only: ${truncate(e instanceof Error ? e.message : String(e), 160)}`);
+      return { supports_streaming: true };
+    }
   }
 
   async setProfilePhoto(filePath: string): Promise<void> {

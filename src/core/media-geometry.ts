@@ -32,6 +32,8 @@ export interface MediaProbe {
   displayAspectRatio?: string;
   /** container duration in seconds; 0/absent is a placeholder, not a usable master */
   durationSec?: number;
+  /** display-matrix rotation in degrees (0/90/180/270), when the container carries one */
+  rotation?: number;
 }
 
 export interface Ratio {
@@ -52,12 +54,21 @@ export interface DisplayGeometry {
   aspectRatio: string;
   /** present when ffprobe's DAR contradicts the SAR-derived display ratio */
   darMismatch?: string;
+  /** normalized display-matrix rotation (0/90/180/270); 0 when none */
+  rotation: number;
+}
+
+/** Normalize a display-matrix angle to the nearest quarter turn in [0, 360). */
+export function normalizeRotation(degrees: number | undefined): 0 | 90 | 180 | 270 {
+  if (!Number.isFinite(degrees)) return 0;
+  const normalized = ((Math.round((degrees as number) / 90) * 90) % 360 + 360) % 360;
+  return (normalized === 90 || normalized === 180 || normalized === 270 ? normalized : 0) as 0 | 90 | 180 | 270;
 }
 
 export type Rendition = "master" | "preview";
 
 export interface UploadMetadata {
-  /** display width the platform should advertise (never coded width on anamorphic media) */
+  /** display width the platform should advertise (never coded width on anamorphic/rotated media) */
   width: number;
   height: number;
   durationSec: number;
@@ -67,6 +78,8 @@ export interface UploadMetadata {
   codedHeight: number;
   sar: string;
   rendition: Rendition;
+  /** display-matrix rotation normalized to a quarter turn (0/90/180/270); sent as metadata only */
+  rotation: number;
 }
 
 /** Parse "32:27", "32/27" or "1.185"; unusable/zero values return undefined. */
@@ -111,8 +124,14 @@ export function deriveDisplayGeometry(probe: MediaProbe): DisplayGeometry {
   }
   const reported = parseRatio(probe.sampleAspectRatio);
   const sar = reported ?? { num: 1, den: 1 };
-  const displayWidth = Math.max(1, Math.round((probe.width * sar.num) / sar.den));
-  const displayHeight = probe.height;
+  // Rotation is a DISPLAY operation applied after SAR: rotate the SAR-corrected frame by a
+  // quarter turn, swapping width/height for 90°/270° so the advertised box matches what a
+  // viewer actually sees (a portrait phone clip stored landscape+rotated stays portrait).
+  const rotation = normalizeRotation(probe.rotation);
+  const rotated = rotation === 90 || rotation === 270;
+  const sarWidth = (probe.width * sar.num) / sar.den;
+  const displayWidth = Math.max(1, Math.round(rotated ? probe.height : sarWidth));
+  const displayHeight = Math.max(1, Math.round(rotated ? sarWidth : probe.height));
   const aspectRatio = ratioLabel(displayWidth, displayHeight);
 
   let darMismatch: string | undefined;
@@ -121,7 +140,7 @@ export function deriveDisplayGeometry(probe: MediaProbe): DisplayGeometry {
     const derived = displayWidth / displayHeight;
     const declared = dar.num / dar.den;
     if (Math.abs(derived - declared) / declared > 0.02) {
-      darMismatch = `stream ${probe.width}x${probe.height} with SAR ${sar.num}:${sar.den} displays as ${aspectRatio} (${displayWidth}x${displayHeight}), but DAR says ${dar.num}:${dar.den}`;
+      darMismatch = `stream ${probe.width}x${probe.height} with SAR ${sar.num}:${sar.den}${rotation ? ` rotated ${rotation}°` : ""} displays as ${aspectRatio} (${displayWidth}x${displayHeight}), but DAR says ${dar.num}:${dar.den}`;
     }
   }
 
@@ -133,6 +152,7 @@ export function deriveDisplayGeometry(probe: MediaProbe): DisplayGeometry {
     sar,
     sarSource: reported ? "reported" : "assumed",
     aspectRatio,
+    rotation,
     ...(darMismatch ? { darMismatch } : {}),
   };
 }
@@ -157,6 +177,7 @@ export function uploadMetadata(probe: MediaProbe, opts: { rendition?: Rendition 
     codedHeight: geometry.codedHeight,
     sar: `${geometry.sar.num}:${geometry.sar.den}`,
     rendition: opts.rendition ?? "master",
+    rotation: geometry.rotation,
   };
 }
 
@@ -204,17 +225,29 @@ export function verifyAdvertisedMetadata(
 /** Parse the compact JSON produced by probeVideoGeometry's ffprobe invocation. */
 export function parseFfprobeJson(text: string): MediaProbe {
   const parsed = JSON.parse(text) as {
-    streams?: Array<{ width?: number; height?: number; sample_aspect_ratio?: string; display_aspect_ratio?: string }>;
+    streams?: Array<{
+      width?: number;
+      height?: number;
+      sample_aspect_ratio?: string;
+      display_aspect_ratio?: string;
+      side_data_list?: Array<{ rotation?: number | string }>;
+    }>;
     format?: { duration?: string };
   };
   const stream = parsed.streams?.find((candidate) => Number(candidate.width) > 0 && Number(candidate.height) > 0) ?? parsed.streams?.[0];
   const duration = Number(parsed.format?.duration);
+  // Rotation arrives via the Display Matrix side data (`stream_side_data=rotation`); a legacy
+  // `rotate` tag is read as a fallback. It is NOT the coded frame — it tells a viewer to turn
+  // the picture, so display geometry must apply it (bd pibot-0xpf.10).
+  const sideRotation = stream?.side_data_list?.find((side) => side.rotation !== undefined)?.rotation;
+  const rotation = Number(sideRotation);
   return {
     width: Number(stream?.width ?? 0),
     height: Number(stream?.height ?? 0),
     ...(stream?.sample_aspect_ratio ? { sampleAspectRatio: stream.sample_aspect_ratio } : {}),
     ...(stream?.display_aspect_ratio ? { displayAspectRatio: stream.display_aspect_ratio } : {}),
     ...(Number.isFinite(duration) ? { durationSec: duration } : {}),
+    ...(Number.isFinite(rotation) ? { rotation } : {}),
   };
 }
 
@@ -230,7 +263,7 @@ export async function probeVideoGeometry(
   const args = [
     "-v", "error",
     "-select_streams", "v:0",
-    "-show_entries", "stream=width,height,sample_aspect_ratio,display_aspect_ratio:format=duration",
+    "-show_entries", "stream=width,height,sample_aspect_ratio,display_aspect_ratio:stream_side_data=rotation:format=duration",
     "-of", "json",
     filePath,
   ];

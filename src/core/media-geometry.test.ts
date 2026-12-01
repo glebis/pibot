@@ -5,6 +5,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import {
   deriveDisplayGeometry,
   isPlaceholderProbe,
+  normalizeRotation,
   parseFfprobeJson,
   probeVideoGeometry,
   uploadMetadata,
@@ -57,6 +58,33 @@ describe("display geometry (bd pibot-0xpf.10)", () => {
     expect(isPlaceholderProbe({ width: 1, height: 1, durationSec: 0 })).toBe(true);
     expect(() => deriveDisplayGeometry({ width: 1, height: 1, durationSec: 12 })).toThrow(/placeholder or invalid/);
   });
+
+  // bd pibot-0xpf.10: a display-matrix rotation is a VIEWER operation, not a coded change.
+  it("normalizes a raw display-matrix angle to a quarter turn", () => {
+    expect(normalizeRotation(90)).toBe(90);
+    expect(normalizeRotation(-90)).toBe(270);
+    expect(normalizeRotation(450)).toBe(90);
+    expect(normalizeRotation(undefined)).toBe(0);
+    expect(normalizeRotation(37)).toBe(0); // not a real rotation — don't guess
+  });
+
+  it("swaps the displayed box for a 90°/270° rotation so portrait stays portrait", () => {
+    const rotated = deriveDisplayGeometry({ width: 1920, height: 1080, sampleAspectRatio: "1:1", durationSec: 12, rotation: 90 });
+    expect(rotated).toMatchObject({ codedWidth: 1920, codedHeight: 1080, displayWidth: 1080, displayHeight: 1920, aspectRatio: "9:16", rotation: 90 });
+    const reversed = deriveDisplayGeometry({ width: 1920, height: 1080, sampleAspectRatio: "1:1", durationSec: 12, rotation: 270 });
+    expect(reversed).toMatchObject({ displayWidth: 1080, displayHeight: 1920, rotation: 270 });
+  });
+
+  it("applies rotation AFTER SAR so an anamorphic rotated clip keeps its display ratio", () => {
+    // coded 720x480, SAR 32:27 → 853x480 SAR-corrected; rotated 90° → 480x853
+    const g = deriveDisplayGeometry({ width: 720, height: 480, sampleAspectRatio: "32:27", durationSec: 30, rotation: 90 });
+    expect(g).toMatchObject({ displayWidth: 480, displayHeight: 853, rotation: 90 });
+  });
+
+  it("leaves a 180° rotation's box unchanged but records it", () => {
+    const g = deriveDisplayGeometry({ width: 640, height: 360, sampleAspectRatio: "1:1", durationSec: 1, rotation: 180 });
+    expect(g).toMatchObject({ displayWidth: 640, displayHeight: 360, rotation: 180 });
+  });
 });
 
 describe("upload metadata truthfulness (bd pibot-0xpf.10)", () => {
@@ -101,6 +129,15 @@ describe("upload metadata truthfulness (bd pibot-0xpf.10)", () => {
     }));
     expect(probe).toEqual({ width: 1080, height: 1920, sampleAspectRatio: "1:1", displayAspectRatio: "9:16", durationSec: 132.033021 });
   });
+
+  it("reads a display-matrix rotation from ffprobe side data", () => {
+    const probe = parseFfprobeJson(JSON.stringify({
+      streams: [{ width: 1920, height: 1080, sample_aspect_ratio: "1:1", display_aspect_ratio: "16:9", side_data_list: [{ side_data_type: "Display Matrix", rotation: 90 }] }],
+      format: { duration: "12.0" },
+    }));
+    expect(probe.rotation).toBe(90);
+    expect(deriveDisplayGeometry(probe)).toMatchObject({ displayWidth: 1080, displayHeight: 1920, rotation: 90 });
+  });
 });
 
 describe.skipIf(!hasFfmpeg)("synthetic local media probing (bd pibot-0xpf.10)", () => {
@@ -140,5 +177,16 @@ describe.skipIf(!hasFfmpeg)("synthetic local media probing (bd pibot-0xpf.10)", 
     const probe = await probeVideoGeometry(make("placeholder-check.mp4", "320x180"));
     const gaps = verifyAdvertisedMetadata({ width: 1, height: 1, durationSec: 0 }, probe);
     expect(gaps.join("\n")).toContain("display geometry is 320x180");
+  });
+
+  it("probes a display-matrix rotation on a real file and advertises the rotated box", async () => {
+    // landscape source re-tagged with a 90° display matrix (as a portrait phone clip is stored)
+    const rotated = path.join(dir, "rotated.mp4");
+    execFileSync("ffmpeg", ["-v", "error", "-y", "-display_rotation", "90", "-i", make("rotated-src.mp4", "320x180"), "-c", "copy", rotated], { stdio: "ignore" });
+    const probe = await probeVideoGeometry(rotated);
+    expect(probe.rotation).toBe(90);
+    const meta = uploadMetadata(probe);
+    expect(meta).toMatchObject({ width: 180, height: 320, rotation: 90 });
+    expect(meta.durationSec).toBeGreaterThan(0);
   });
 });

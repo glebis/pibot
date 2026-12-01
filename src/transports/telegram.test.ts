@@ -195,8 +195,81 @@ describe("destination-aware delivery receipts (bd pibot-cida)", () => {
       const sendDocument = vi.fn();
       const t = transportWithApi({ sendVideo, sendDocument });
       expect(await t.sendMedia("42", file)).toMatchObject({ messageId: 31, mediaType: "video", peer: "telegram:coach:42", evidence: "ack" });
+      // the probe of an undecodable fixture fails → streaming only, never a bad 1×1/0 advert
       expect(sendVideo).toHaveBeenCalledWith("42", expect.any(InputFile), { supports_streaming: true });
       expect(sendDocument).not.toHaveBeenCalled();
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  // bd pibot-0xpf.10: measured metadata from the ACTUAL upload file, not a sender claim.
+  it("advertises width/height/duration measured from the uploaded file", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-video-"));
+    try {
+      const file = path.join(dir, "clip.mp4");
+      fs.writeFileSync(file, "mp4");
+      const sendVideo = vi.fn(async () => ({ message_id: 41, chat: { id: 42 }, video: { file_id: "v" } }));
+      const t = transportWithApi({ sendVideo });
+      (t as unknown as { probeVideo: unknown }).probeVideo = vi.fn(async (p: string) => {
+        expect(p).toBe(file); // probed the ACTUAL upload path
+        return { width: 1080, height: 1920, sampleAspectRatio: "1:1", durationSec: 178.9 };
+      });
+      await t.sendMedia("42", file);
+      expect(sendVideo).toHaveBeenCalledWith("42", expect.any(InputFile), { supports_streaming: true, width: 1080, height: 1920, duration: 179 });
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("advertises display geometry for an anamorphic clip, never coded pixels", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-video-"));
+    try {
+      const file = path.join(dir, "anamorphic.mp4");
+      fs.writeFileSync(file, "mp4");
+      const sendVideo = vi.fn(async () => ({ message_id: 42, chat: { id: 42 }, video: { file_id: "v" } }));
+      const t = transportWithApi({ sendVideo });
+      (t as unknown as { probeVideo: unknown }).probeVideo = vi.fn(async () => ({ width: 720, height: 480, sampleAspectRatio: "32:27", displayAspectRatio: "16:9", durationSec: 30 }));
+      await t.sendMedia("42", file);
+      expect(sendVideo).toHaveBeenCalledWith("42", expect.any(InputFile), expect.objectContaining({ width: 853, height: 480 }));
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("applies a display-matrix rotation so a portrait clip is advertised portrait", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-video-"));
+    try {
+      const file = path.join(dir, "rotated.mp4");
+      fs.writeFileSync(file, "mp4");
+      const sendVideo = vi.fn(async () => ({ message_id: 43, chat: { id: 42 }, video: { file_id: "v" } }));
+      const t = transportWithApi({ sendVideo });
+      // stored landscape (1920x1080) but rotated 90° → a viewer sees 1080x1920 portrait
+      (t as unknown as { probeVideo: unknown }).probeVideo = vi.fn(async () => ({ width: 1920, height: 1080, sampleAspectRatio: "1:1", durationSec: 12, rotation: 90 }));
+      await t.sendMedia("42", file);
+      expect(sendVideo).toHaveBeenCalledWith("42", expect.any(InputFile), expect.objectContaining({ width: 1080, height: 1920 }));
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("a malformed/unsupported clip still uploads, without bogus metadata or a document downgrade", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-video-"));
+    try {
+      const file = path.join(dir, "broken.mp4");
+      fs.writeFileSync(file, "not-a-real-mp4");
+      const sendVideo = vi.fn(async () => ({ message_id: 44, chat: { id: 42 }, video: { file_id: "v" } }));
+      const sendDocument = vi.fn();
+      const t = transportWithApi({ sendVideo, sendDocument });
+      (t as unknown as { probeVideo: unknown }).probeVideo = vi.fn(async () => { throw new Error("refused: no decodable video stream"); });
+      await t.sendMedia("42", file);
+      expect(sendVideo).toHaveBeenCalledWith("42", expect.any(InputFile), { supports_streaming: true });
+      expect(sendDocument).not.toHaveBeenCalled();
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("a placeholder probe is refused rather than advertised as 1×1/0", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-video-"));
+    try {
+      const file = path.join(dir, "placeholder.mp4");
+      fs.writeFileSync(file, "mp4");
+      const sendVideo = vi.fn(async () => ({ message_id: 45, chat: { id: 42 }, video: { file_id: "v" } }));
+      const t = transportWithApi({ sendVideo });
+      (t as unknown as { probeVideo: unknown }).probeVideo = vi.fn(async () => ({ width: 1, height: 1, durationSec: 0 }));
+      await t.sendMedia("42", file);
+      expect(sendVideo).toHaveBeenCalledWith("42", expect.any(InputFile), { supports_streaming: true });
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 
