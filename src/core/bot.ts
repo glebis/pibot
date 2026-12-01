@@ -1788,6 +1788,13 @@ export class PiBot implements HeartbeatHost {
     "wake": "/wake",
   };
 
+  /**
+   * A message that is ONLY the probe request — "widget demo", "виджет демо", "демо", "demo",
+   * optionally with trailing punctuation. Anchored at both ends so ordinary speech that merely
+   * mentions the word ("build a demo", "explain widget demos", a demolab URL) keeps normal
+   * routing instead of being hijacked into the widget probe (bd pibot-0xpf.11). */
+  private static WIDGET_DEMO_PROBE = /^(?:widget\s*demo|виджет\s*демо|демо|demo)[\s!.,?;:…]*$/iu;
+
   async handleIncoming(t: Transport, chatId: string, raw: string, reply?: ReplyContext, messageId?: number): Promise<void> {
     const text = raw.trim();
     if (!text) return;
@@ -1808,22 +1815,21 @@ export class PiBot implements HeartbeatHost {
     // quick-action keyboard buttons arrive as plain text
     const quick = PiBot.QUICK_ACTIONS[text.toLowerCase()];
     if (quick) return void (await this.handleCommand(t, chatId, quick, incomingMessageId));
-    // widget demo probe window: an owner-PRIVATE message that mentions demo in either language
-    // ("widget demo", "виджет демо", a bare "демо") routes to the probe command — groups and
-    // sub-bot chats keep normal routing, and the command re-gates everything
-    if (/^[1-9]\d*$/.test(chatId) && /(?:демо|demo)/iu.test(text)) {
-      return void (await this.handleCommand(t, chatId, "/widgetdemo", incomingMessageId));
-    }
-    // slash commands always work, even with a question pending
-    if (/(?:^|[^\p{L}\p{N}])widget\s*demo[!.,?;:\s…]*$/iu.test(text)) return void (await this.handleCommand(t, chatId, "/widgetdemo", incomingMessageId));
     // slash commands always work, even with a question pending
     if (text.startsWith("/")) return void (await this.handleCommand(t, chatId, text, incomingMessageId));
     if (lab?.requiresIsolatedConversation(t, chatId)) {
       await this.answerLabParticipant(t, chatId, text, reply, incomingMessageId);
       return;
     }
-    // a pending structured question eats the next plain message in this chat
+    // a pending structured question eats the next plain message in this chat — checked BEFORE
+    // the probe window so a structured answer is never swallowed as a demo request
     if (this.questions.answerViaText(ck, text)) return;
+    // widget demo probe window (bd pibot-0xpf.11): ONLY an explicit probe request in an
+    // owner-PRIVATE chat routes to the probe command. An ordinary link (".../demolab/...") or a
+    // request to build/explain a demo keeps normal routing; the command re-gates privacy and dedup.
+    if (/^[1-9]\d*$/.test(chatId) && PiBot.WIDGET_DEMO_PROBE.test(text)) {
+      return void (await this.handleCommand(t, chatId, "/widgetdemo", incomingMessageId));
+    }
     const agentId = resolvedAgentId ?? this.currentAgent(ck);
     if (!agentId) {
       await t.notifyError(chatId, "No agents yet. Create one: /newagent myfriend <persona text>");

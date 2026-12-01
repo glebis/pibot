@@ -2109,12 +2109,43 @@ describe("widget demo trigger (Bot API 10.4)", () => {
     f.editMessageWidgetData = vi.fn(async () => undefined);
   }
 
-  it("routes any demo mention in a private owner chat to the widget command, any language or form", async () => {
-    for (const phrase of ["Widget demo!", "widget demo", "WIDGET  DEMO", "/widgetdemo", "Давайте создаем еще один демо.", "демо"]) {
+  it("routes ONLY an explicit probe request in a private owner chat to the widget command, any language", async () => {
+    for (const phrase of ["Widget demo!", "widget demo", "WIDGET  DEMO", "/widgetdemo", "демо", "Демо?", "виджет демо"]) {
       const t = makeBot();
       await t.transport.say(phrase);
       expect(t.transport.pushed.some((p) => p.opts.text.includes("widget cards") || p.opts.text.includes("Card sent") || p.opts.text.includes("could not send")), phrase).toBe(true);
     }
+  });
+
+  it("preserves ordinary link and development intent instead of hijacking it (bd pibot-0xpf.11)", async () => {
+    // The observed failure: a demolab URL in an owner DM returned a probe rejection.
+    const phrases = [
+      "https://github.com/google-gemini/demolab/tree/main/skills/gemini-frontend-design",
+      "Давайте создаем еще один демо.",
+      "build me a demo of the checkout flow",
+      "explain widget demos",
+      "how does the демо card work?",
+      "demo here: https://example.com/x",
+    ];
+    for (const phrase of phrases) {
+      const t = makeBot();
+      await t.transport.say(phrase);
+      // never the probe card or its rejection; the turn reaches the agent instead
+      expect(t.transport.pushed.some((p) => p.opts.text.includes("widget cards") || p.opts.text.includes("Card sent")), phrase).toBe(false);
+      expect(t.promptSpy).toHaveBeenCalledTimes(1);
+      expect(String(t.promptSpy.mock.calls[0][0])).toContain(phrase);
+    }
+  });
+
+  it("lets a pending structured answer through even when it reads like a probe word", async () => {
+    const t = makeBot();
+    const answerViaText = vi.fn(() => true);
+    (t.bot as unknown as { questions: { answerViaText: (ck: string, text: string) => boolean } }).questions.answerViaText = answerViaText;
+    const sendWidget = vi.fn(() => ({ messageId: 7 }));
+    withWidgetMethods(t.transport, sendWidget as unknown as () => { messageId?: number });
+    await t.transport.say("demo");
+    expect(answerViaText).toHaveBeenCalledWith("mock:42", "demo");
+    expect(sendWidget).not.toHaveBeenCalled();
   });
 
   it("a working transport reports the card and registers its demo state; a failing one reports the honest reason", async () => {
@@ -2148,7 +2179,7 @@ describe("widget demo trigger (Bot API 10.4)", () => {
     });
     withWidgetMethods(bad.transport, failing as unknown as () => { messageId?: number });
     await bad.transport.say("демо");
-    await bad.transport.say("демо ещё раз");
+    await bad.transport.say("демо!"); // an explicit retry still counts as a fresh probe request
     expect(failing).toHaveBeenCalledTimes(2);
     // expired window: send a fresh card again
     const b = t.bot as unknown as { widgetDemoSentAt: Map<string, number> };
