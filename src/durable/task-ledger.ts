@@ -304,12 +304,128 @@ export interface TaskRunner {
 }
 
 /** bd attention budget: the owner’s chat sees the verdict and the deliverable pointers;
- *  the full operational memo stays in the ledger. Deterministic cap, not model manners. */
+ *  the full operational memo stays in the ledger. Deterministic cap, not model manners.
+ *
+ *  Content-preserving (bd pibot-cida): the budget is spent on useful lines and artifact
+ *  references, not on blank lines or bare headings. A link that appears AFTER the line cap is
+ *  still surfaced as an actionable reference, so a 12-item list whose URLs sit below the head
+ *  does not degrade into "the full report is in the task log". The contract is bounded and
+ *  deterministic — it cannot promise an arbitrary "requested list"; it preserves what the
+ *  result text actually carries. */
+
+/** Useful lines kept verbatim before the artifact-reference block. */
+export const OWNER_REPORT_HEAD_LINES = 4;
+/** A small list-like result is kept whole when it fits this budget. */
+export const OWNER_LIST_BUDGET = 1200;
+/** Hard character budget for the kept head lines. */
+export const OWNER_BODY_BUDGET = 1200;
+/** Budget for the appended artifact references (whole links only, never cut). */
+export const OWNER_REF_BUDGET = 600;
+export const OWNER_REF_MAX = 8;
+const OWNER_REF_CHARS = 300;
+
+/** Blank lines, headings and horizontal rules crowd the budget without carrying content. */
+const OWNER_NON_CONTENT = /^\s*(?:#{1,6}(?:\s|$)|[-*_]{3,}\s*$)/;
+/** Ledger-authored disclosures that must survive the cap verbatim (cap notice, fact-check). */
+const OWNER_NOTICE = /^\s*(?:\[truncated:|⚠️ fact-check:)/;
+const OWNER_LIST_ITEM = /^\s*(?:[-*+•]|\d+[.)])\s+/;
+
+/** Drop blank/heading-only/rule lines; every line counts when nothing else is left. */
+function ownerContentLines(lines: string[]): string[] {
+  const content = lines.filter((line) => line.trim() && !OWNER_NON_CONTENT.test(line));
+  return content.length ? content : lines.filter((line) => line.trim());
+}
+
+/** Cut at a token boundary so a truncated tail never leaves half a URL or link behind. */
+function ownerSafeCut(line: string, max: number): string {
+  if (line.length <= max) return line;
+  const cut = line.slice(0, max).replace(/\s+\S*$/, "");
+  return `${cut || line.slice(0, max)}…`;
+}
+
+/**
+ * Artifact references carried by the FULL result text: markdown/HTTP links, wikilinks,
+ * obsidian URIs and absolute local-note paths. Bounded, deduped, and never mutated — a link is
+ * kept whole or omitted, so the owner report never ships a broken URL.
+ */
+export function collectOwnerArtifactRefs(text: string): string[] {
+  const found: Array<{ index: number; ref: string }> = [];
+  const push = (index: number, ref: string): void => {
+    const clean = ref.trim();
+    if (clean && clean.length <= OWNER_REF_CHARS) found.push({ index, ref: clean });
+  };
+  // Markdown links first; their span is then blanked so the bare-URL pass cannot duplicate it.
+  let scrubbed = "";
+  let cursor = 0;
+  for (const m of text.matchAll(/\[[^\]]{1,200}\]\([^()\s]{1,400}\)/g)) {
+    push(m.index ?? 0, m[0]);
+    scrubbed += text.slice(cursor, m.index) + " ".repeat(m[0].length);
+    cursor = (m.index ?? 0) + m[0].length;
+  }
+  scrubbed += text.slice(cursor);
+  for (const m of scrubbed.matchAll(/https?:\/\/[^\s)\]<>"']+/g)) push(m.index ?? 0, m[0]);
+  for (const m of text.matchAll(/\[\[[^\]\n]{1,200}\]\]/g)) push(m.index ?? 0, m[0]);
+  for (const m of text.matchAll(/obsidian:\/\/[^\s)\]<>"']+/g)) push(m.index ?? 0, m[0]);
+  for (const m of text.matchAll(/(?:^|\s)(\/[^\s"'`()<>[\],;]+\.(?:md|txt|canvas|pdf|json|csv|png|jpe?g|mp4|mov|webm|m4a|mp3|ogg))/g)) {
+    push((m.index ?? 0) + (m[0].length - m[1].length), m[1]);
+  }
+  const seen = new Set<string>();
+  return found
+    .sort((a, b) => a.index - b.index)
+    .map((hit) => hit.ref)
+    .filter((ref) => (seen.has(ref) ? false : (seen.add(ref), true)))
+    .slice(0, OWNER_REF_MAX);
+}
+
 export function ownerReport(head: string, text: string): string {
   const lines = text.split("\n");
   if (lines.length <= 4 && text.length <= 420) return `${head}\n\n${text}`;
-  const keep = lines.slice(0, 4).join("\n").trimEnd();
-  return `${head}\n\n${keep}\n\n… full report is in the task log (${lines.length} lines).`;
+
+  const content = ownerContentLines(lines);
+  // Ledger disclosures (the cap notice, the fact-check line) are part of the verdict and are
+  // kept verbatim, outside the head budget — spending budget on them would hide the outcome.
+  const notices = content.filter((line) => OWNER_NOTICE.test(line));
+  const body0 = content.filter((line) => !OWNER_NOTICE.test(line));
+  const listLike = body0.length > 0
+    && body0.every((line) => OWNER_LIST_ITEM.test(line))
+    && body0.join("\n").length <= OWNER_LIST_BUDGET;
+  const lineCap = listLike ? body0.length : OWNER_REPORT_HEAD_LINES;
+
+  const kept: string[] = [];
+  let used = 0;
+  for (const line of body0) {
+    if (kept.length >= lineCap) break;
+    const room = OWNER_BODY_BUDGET - used;
+    if (room <= 0) break;
+    kept.push(line.length > room ? ownerSafeCut(line, room) : line);
+    used += Math.min(line.length, room) + 1;
+  }
+  const truncated = kept.length < body0.length;
+
+  // Surface references that the head lines did not already carry (a link below the cut stays
+  // actionable). Refs are whole or omitted; the per-line cap never splits one.
+  const refs = collectOwnerArtifactRefs(text).filter((ref) => !kept.some((line) => line.includes(ref)));
+  let refBlock = "";
+  if (refs.length) {
+    const keptRefs: string[] = [];
+    let budget = OWNER_REF_BUDGET;
+    for (const ref of refs) {
+      if (budget - (ref.length + 1) < 0) break;
+      keptRefs.push(ref);
+      budget -= ref.length + 1;
+    }
+    if (keptRefs.length) {
+      refBlock = `Artifacts:\n${keptRefs.map((ref) => `- ${ref}`).join("\n")}`;
+      if (keptRefs.length < refs.length) refBlock += "\n- (more references omitted)";
+    }
+  }
+
+  const parts = [kept.join("\n"), refBlock, notices.join("\n")].filter(Boolean);
+  let report = parts.join("\n\n");
+  if (truncated && !notices.some((line) => line.startsWith("[truncated:"))) {
+    report += `\n\n… full report is in the task log (${lines.length} lines).`;
+  }
+  return `${head}\n\n${report}`;
 }
 export interface TaskLedger {
   start(input: LedgerTaskInput, requestId?: string): Promise<LedgerEntry>;

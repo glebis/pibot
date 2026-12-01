@@ -963,7 +963,7 @@ describe("owner-facing task completion report (attention budget)", () => {
     const text = ["Вердин verdict", "note path", "provenance"].join("\n");
     expect(ownerReport(head, text)).toBe(`${head}\n\n${text}`);
   });
-  it("caps a long operational memo to its first lines plus a ledger pointer", () => {
+  it("caps a long operational memo to its first useful lines plus a ledger pointer", () => {
     const head = "✅ Task done: **transcription**";
     const text = ["line one", "line two", "line three", "line four", "line five", "line twenty"].join("\n");
     const out = ownerReport(head, text);
@@ -973,6 +973,65 @@ describe("owner-facing task completion report (attention budget)", () => {
     expect(out).not.toContain("line five");
     expect(out).not.toContain("line twenty");
     expect(out).toContain("task log");
+  });
+
+  // bd pibot-cida: the Nov 30 task announced 12 repos but replaced the useful output with
+  // "full report is in the task log"; the owner then had to ask twice for the list/links.
+  it("keeps an actionable artifact reference that appears AFTER the head lines", () => {
+    const head = "✅ Task done: **12 repos**";
+    const text = [
+      "Collected 12 repositories.",
+      "",
+      "## Index",
+      "- first",
+      "- second",
+      "- third",
+      "- fourth",
+      "Sources: [demolab](https://github.com/google-gemini/demolab) and /Users/me/vault/repos.md",
+    ].join("\n");
+    const out = ownerReport(head, text);
+    expect(out).toContain("https://github.com/google-gemini/demolab");
+    expect(out).toContain("/Users/me/vault/repos.md");
+    expect(out).toContain("Artifacts:");
+    // blank lines and the bare heading never crowd out the content
+    expect(out).not.toContain("## Index");
+  });
+
+  it("keeps a modest list's URLs within budget instead of dropping them", () => {
+    const head = "✅ Task done: **shortlist**";
+    const text = [
+      "- repo one https://github.com/a/one",
+      "- repo two https://github.com/b/two",
+      "- repo three https://github.com/c/three",
+      "- repo four https://github.com/d/four",
+      "- repo five https://github.com/e/five",
+    ].join("\n");
+    const out = ownerReport(head, text);
+    for (const url of ["a/one", "b/two", "c/three", "d/four", "e/five"]) expect(out).toContain(url);
+    expect(out).not.toContain("task log"); // the whole small list fit — nothing was cut
+  });
+
+  it("stays bounded on a very long result without corrupting links", () => {
+    const head = "✅ Task done: **big**";
+    const filler = Array.from({ length: 200 }, (_, i) => `detail line ${i} ${"x".repeat(80)}`);
+    const text = [...filler, "Final note: [report](https://example.com/report.pdf)", "See [[Vault/Note]]"].join("\n");
+    const out = ownerReport(head, text);
+    expect(out.length).toBeLessThan(4000);
+    expect(out).toContain("https://example.com/report.pdf");
+    expect(out).toContain("[[Vault/Note]]");
+    expect(out).toContain("task log");
+    // a whole markdown link is preserved; a cut line never leaves a dangling "](" fragment
+    expect(out).not.toMatch(/\]\([^)]*$/m);
+  });
+
+  it("does not split a URL when a single kept line exceeds the body budget", () => {
+    const head = "✅ Task done: **one long line**";
+    const text = `Intro ${"y".repeat(1500)} then https://example.com/long/path/that/matters`;
+    const out = ownerReport(head, text);
+    // the raw URL may be cut from the body, but if surfaced as a reference it stays whole
+    const refs = out.split("\n").filter((line) => line.includes("example.com"));
+    for (const line of refs) if (line.startsWith("- ")) expect(line).toBe("- https://example.com/long/path/that/matters");
+    expect(out.length).toBeLessThan(4000);
   });
 });
 
