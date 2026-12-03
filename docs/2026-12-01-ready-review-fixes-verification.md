@@ -176,3 +176,57 @@ $ npm test                   # 173 files, 3668 tests passed
 The supervisor restored isolated `node_modules` in this worktree after the
 shared source dependencies disappeared; the repair keeps that isolation and does
 not recreate the old symlink or touch shared `node_modules`.
+
+## Re-audit defect — age/source association (2026-12-01, same handoff)
+
+An independent re-audit of `a0bbb27` confirmed the five original repros pass but
+found one remaining P2 false positive in the same age/source association: the old
+rule selected every earlier date that had *any* age label after it, so a review
+date and a future scheduled date were read as source publication dates.
+
+Repro (both correct sentences, both previously flagged `inconsistent: 1`):
+
+1. `As of 2026-11-28, the review on 2026-11-27 found that the source dated 2026-11-18 is 10 days old.`
+   — old `sourceAges` `[1, 10]`; the review date is not a source.
+2. `As of 2026-11-28, the source dated 2026-11-18 is 10 days old and the next review scheduled for 2026-12-01 concerns a second source dated 2026-11-19 that is 9 days old.`
+   — old `sourceAges` `[10, -3, 9]`; the future review date is not a source.
+
+**Fix** (`src/core/fact-check.ts`, `anchoredAgeClaim`): each age label is now
+associated with the *nearest preceding non-anchor date*, and that association is
+extended backward only across a coordinated list (`and`/`or`/`&`/`plus`/`also`/
+`both` or punctuation-only gap — `coordinatedGap`). Every other earlier date is
+ignored. This is a deterministic, positional-plus-connective rule, not NLP. The
+anchor, missing-label and multi-anchor skips are unchanged, as is the as-of
+derivation.
+
+Retained:
+- Original fixture `As of 2026-11-28, the Nov 18 and Nov 19 sources are three days old.`
+  still flags `10d, 9d` (coordinated list keeps both sources, wrong shared label caught).
+- Valid trailing as-of wording and all prior `scanRelativeDateClaims` /
+  `scanNumericClaims` behavior are untouched.
+
+**Tests** (red-before confirmed: the two new direct tests fail against the old
+`anchoredAgeClaim`):
+- `src/core/fact-check.test.ts` — review-date and future-scheduled-date examples
+  accepted with `sourceAges [10]` and `[9, 10]`; coordinated-list wrong label
+  still flagged; correct two-label list accepted.
+- `src/durable/task-ledger.test.ts` — both sentences flow through the real
+  `start → done → notify` path and deliver exactly one notice with no
+  `age-check` line.
+
+### Checks (re-audit repair)
+
+```
+$ npx vitest run src/core/fact-check.test.ts src/durable/task-ledger.test.ts  # 2 files, 128 passed
+$ npm run typecheck          # exit 0
+$ git diff --check           # exit 0
+$ npm test                   # 173 files, 3672 tests passed
+```
+
+### Residual risks (re-audit)
+
+- The age check remains a *label* check against the calendar the text names; it
+  does not verify publication dates or source truth externally.
+- A sentence that coordinates dates with an unusual connector outside the small
+  allow-list is conservatively skipped (never flagged), not guessed.
+- Activation/playback/live verification remain pending for every slice.

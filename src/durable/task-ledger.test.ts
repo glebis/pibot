@@ -656,6 +656,27 @@ describe("durable task ledger", () => {
     } finally { await ledger.close(); }
   });
 
+  // review re-audit (bd pibot-wr9m): a review date and a future scheduled date are not source
+  // ages, so these correct completions must reach the owner with no age-check warning at all.
+  it("does not warn on a review date or a future scheduled date beside a correct source age", async () => {
+    const NOV28 = Date.UTC(2026, 10, 28, 9, 0);
+    const texts = [
+      "As of 2026-11-28, the review on 2026-11-27 found that the source dated 2026-11-18 is 10 days old.",
+      "As of 2026-11-28, the source dated 2026-11-18 is 10 days old and the next review scheduled for 2026-12-01 concerns a second source dated 2026-11-19 that is 9 days old.",
+    ];
+    for (const text of texts) {
+      const { r, notes } = runner(async () => text);
+      const ledger = await openTaskLedger({ runner: r, now: () => NOV28 });
+      try {
+        const t = await ledger.start(input);
+        const done = await until(() => ledger.get(t.id), (e) => e?.status === "done");
+        expect(done!.result).not.toContain("age-check");
+        await until(async () => notes.length, (n) => n === 1);
+        expect(notes[0]).not.toContain("age-check");
+      } finally { await ledger.close(); }
+    }
+  });
+
   it("does not present an unrewritable relative-date result as done", async () => {
     // A clause we cannot safely rewrite (blocked) must become partial, never ✅ done.
     const OCT26 = Date.UTC(2026, 9, 26, 7, 32);

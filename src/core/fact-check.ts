@@ -241,6 +241,17 @@ function ageNumber(token: string): number {
   return Number.isFinite(Number(key)) ? Number(key) : (WORD_NUMBERS[key] ?? NaN);
 }
 
+/** Only coordinating connectors/punctuation may sit between two dates that share one age label. */
+const COORDINATING_GAP = new Set(["and", "or", "&", "plus", "also", "both"]);
+
+/** True when two dates are written as a coordinated list ("Nov 18 and Nov 19", "2026-11-18, 2026-11-19"). */
+function coordinatedGap(segment: string, a: ExplicitDate, b: ExplicitDate): boolean {
+  const [left, right] = a.index <= b.index ? [a, b] : [b, a];
+  const between = segment.slice(left.index + left.raw.length, right.index);
+  const words = between.replace(/[^\p{L}\p{N}]+/gu, " ").trim().split(/\s+/).filter(Boolean);
+  return words.every((w) => COORDINATING_GAP.has(w.toLowerCase()));
+}
+
 export interface AnchoredAgeClaim {
   /** dayNumber of the as-of anchor */
   asOfDay: number;
@@ -273,14 +284,29 @@ export function anchoredAgeClaim(
     .map((m) => ageNumber(m[1]))
     .filter((n) => Number.isFinite(n) && n >= 0 && n <= 366);
   if (!statedAges.length) return undefined;
-  // A date is a SOURCE of a stated age only when a label textually follows it: "the Nov 18
-  // source is 10 days old". A later date with no age label after it ("the next review is
-  // scheduled for 2026-12-01") is a separate date, not a source — counting it produced a false
-  // age of -3 days for an otherwise correct sentence (review fix). Bare durations ("evaluated
-  // for 3 days") never form a label at all, so they cannot accuse a source.
+  // A date is a SOURCE of a stated age only when that age label textually belongs to it. The
+  // label describes the date immediately before it, so associate each label with the NEAREST
+  // preceding non-anchor date and extend backward only across a coordinated list ("Nov 18 and
+  // Nov 19 … are three days old"). Position alone must not select every earlier date: a review
+  // date ("the review on 2026-11-27 found … its 2026-11-18 source is 10 days old") and a future
+  // scheduled date ("the next review scheduled for 2026-12-01 …") are not source publication
+  // dates, and counting them produced false ages of 1 and -3 for correct sentences (review fix).
+  const sourceDates = new Set<ExplicitDate>();
+  for (const ageMatch of ageMatches) {
+    const before = dates.filter((d) => d !== anchor && d.index < (ageMatch.index ?? 0));
+    if (!before.length) continue;
+    let leftmost = before[before.length - 1];
+    sourceDates.add(leftmost);
+    for (let i = before.length - 2; i >= 0; i--) {
+      const prev = before[i];
+      if (!coordinatedGap(segment, prev, leftmost)) break;
+      sourceDates.add(prev);
+      leftmost = prev;
+    }
+  }
   const sources = dates.filter((d) => d !== anchor
     && Math.abs(d.daysFromNow) <= 3660
-    && ageMatches.some((m) => (m.index ?? 0) > d.index));
+    && sourceDates.has(d));
   if (!sources.length) return undefined;
   // anchor.daysFromNow is relative to `now`; derive the absolute day so source ages are
   // independent of the machine clock and depend only on the dates the text names.

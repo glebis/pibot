@@ -248,4 +248,28 @@ describe("anchored age of dated sources (bd pibot-wr9m)", () => {
     expect(check).toMatchObject({ checked: 1, inconsistent: 1 });
     expect(check.failures[0]).toContain("10d, 9d");
   });
+
+  // review re-audit (bd pibot-wr9m): a review date is not a source's publication date. The age
+  // label belongs to the date immediately before it, not to every earlier date in the clause.
+  it("does not read a review date as the age of a source (review-date false positive)", () => {
+    const text = "As of 2026-11-28, the review on 2026-11-27 found that the source dated 2026-11-18 is 10 days old.";
+    const claim = anchoredAgeClaim(text, { now: NOV28, timeZone: BERLIN });
+    expect(claim?.sourceAges).toEqual([10]); // 2026-11-27 (age 1) is not a source
+    expect(scanAnchoredAgeClaims(text, { now: NOV28, timeZone: BERLIN })).toMatchObject({ checked: 1, inconsistent: 0 });
+  });
+
+  it("does not read a future review date as a source age (scheduled-date false positive)", () => {
+    const text = "As of 2026-11-28, the source dated 2026-11-18 is 10 days old and the next review scheduled for 2026-12-01 concerns a second source dated 2026-11-19 that is 9 days old.";
+    const claim = anchoredAgeClaim(text, { now: NOV28, timeZone: BERLIN });
+    expect(claim?.sourceAges.sort((a, b) => a - b)).toEqual([9, 10]); // 2026-12-01 (age -3) excluded
+    expect(scanAnchoredAgeClaims(text, { now: NOV28, timeZone: BERLIN })).toMatchObject({ checked: 1, inconsistent: 0 });
+  });
+
+  it("keeps multi-source coordination but still flags the wrong shared age", () => {
+    // Two sources sharing one label must both count; the wrong label is still caught.
+    const wrong = "As of 2026-11-28, the Nov 18 and Nov 19 sources are three days old.";
+    expect(scanAnchoredAgeClaims(wrong, { now: NOV28, timeZone: BERLIN })).toMatchObject({ checked: 1, inconsistent: 1 });
+    const right = "As of 2026-11-28, the Nov 18 source is 10 days old and the Nov 19 source is 9 days old.";
+    expect(scanAnchoredAgeClaims(right, { now: NOV28, timeZone: BERLIN })).toMatchObject({ checked: 1, inconsistent: 0 });
+  });
 });
