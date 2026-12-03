@@ -244,6 +244,59 @@ function ageNumber(token: string): number {
 /** Only coordinating connectors/punctuation may sit between two dates that share one age label. */
 const COORDINATING_GAP = new Set(["and", "or", "&", "plus", "also", "both"]);
 
+// A date is a SOURCE date (the thing whose age an age label states) only when the words hugging
+// it attribute it to a source/publication. A REVIEW, MEETING or DEADLINE date is an EVENT date
+// and is never the subject of a source age, even when it is the nearest date before the label.
+// This is a bounded allow/deny vocabulary, not a parser: an unrecognised date is "other" and is
+// never counted, so missing/ambiguous attribution is skipped rather than guessed (the review
+// requirement: a false accusation is worse than a miss).
+const SOURCE_WORDS = new Set([
+  "source", "sources", "paper", "papers", "article", "articles", "report", "reports",
+  "study", "studies", "post", "posts", "note", "notes", "dataset", "datasets",
+  "docs", "documentation", "repo", "repository", "release", "releases", "publication",
+  "preprint", "issue", "thread", "entry", "entries", "listing", "listings",
+  "источник", "источники", "источника", "источников", "статья", "статьи", "статью", "статей",
+  "публикация", "публикации", "отчёт", "отчет", "отчёты", "отчеты", "исследование", "исследования",
+]);
+const PUBLICATION_VERBS = new Set([
+  "published", "posted", "released", "dated", "issued", "written", "filed",
+  "опубликован", "опубликовано", "опубликованы", "опубликована", "выпущен", "выпущено",
+]);
+const EVENT_WORDS = new Set([
+  "review", "reviews", "reviewed", "meeting", "meetings", "deadline", "deadlines",
+  "conference", "webinar", "event", "events", "scheduled", "rescheduled", "due",
+  "workshop", "interview", "appointment", "standup", "retrospective", "checkup",
+  "ревью", "встреча", "встречи", "дедлайн", "дедлайна", "конференция", "созвон", "звонок",
+  "назначено", "запланирован", "запланировано", "проверка", "собеседование",
+]);
+
+function isSourceToken(word: string): boolean {
+  const w = word.toLowerCase();
+  return SOURCE_WORDS.has(w) || PUBLICATION_VERBS.has(w);
+}
+
+/** Words hugging a span, bounded so a nearby attribution is seen but a distant one is not. */
+function windowWords(segment: string, start: number, end: number, before: number, after: number): { before: string[]; after: string[] } {
+  const tokenize = (s: string): string[] => s.match(/[\p{L}\p{N}]+/gu) ?? [];
+  return {
+    before: tokenize(segment.slice(0, start)).slice(-before),
+    after: tokenize(segment.slice(end)).slice(0, after),
+  };
+}
+
+/**
+ * Whether an explicit date is the SOURCE an age label describes, an unrelated EVENT date, or
+ * neither. The immediately-preceding words dominate: a review/meeting/deadline word makes it an
+ * EVENT even if a source word trails it ("the next review scheduled for 2026-12-01 concerns a
+ * second source"). Only a date with clear source/publication attribution is "source".
+ */
+function dateRole(segment: string, date: ExplicitDate): "source" | "event" | "other" {
+  const { before, after } = windowWords(segment, date.index, date.index + date.raw.length, 3, 2);
+  if (before.some((w) => EVENT_WORDS.has(w.toLowerCase()))) return "event";
+  if ([...before, ...after].some(isSourceToken)) return "source";
+  return "other";
+}
+
 /** True when two dates are written as a coordinated list ("Nov 18 and Nov 19", "2026-11-18, 2026-11-19"). */
 function coordinatedGap(segment: string, a: ExplicitDate, b: ExplicitDate): boolean {
   const [left, right] = a.index <= b.index ? [a, b] : [b, a];
@@ -284,21 +337,23 @@ export function anchoredAgeClaim(
     .map((m) => ageNumber(m[1]))
     .filter((n) => Number.isFinite(n) && n >= 0 && n <= 366);
   if (!statedAges.length) return undefined;
-  // A date is a SOURCE of a stated age only when that age label textually belongs to it. The
-  // label describes the date immediately before it, so associate each label with the NEAREST
-  // preceding non-anchor date and extend backward only across a coordinated list ("Nov 18 and
-  // Nov 19 … are three days old"). Position alone must not select every earlier date: a review
-  // date ("the review on 2026-11-27 found … its 2026-11-18 source is 10 days old") and a future
-  // scheduled date ("the next review scheduled for 2026-12-01 …") are not source publication
-  // dates, and counting them produced false ages of 1 and -3 for correct sentences (review fix).
+  // A date is a SOURCE of a stated age only when the label textually belongs to it, i.e. it is the
+  // date immediately before the label AND that date carries source publication attribution.
+  // Position alone is not association: if the nearest preceding date is an EVENT (a review or
+  // meeting date) or has no source attribution, the clause does not say which source the age
+  // belongs to, so the label is skipped rather than mis-associated. A coordinated list ("Nov 18
+  // and Nov 19 … are three days old") extends backward, but only across non-event dates.
   const sourceDates = new Set<ExplicitDate>();
   for (const ageMatch of ageMatches) {
     const before = dates.filter((d) => d !== anchor && d.index < (ageMatch.index ?? 0));
     if (!before.length) continue;
-    let leftmost = before[before.length - 1];
-    sourceDates.add(leftmost);
+    const nearest = before[before.length - 1];
+    if (dateRole(segment, nearest) !== "source") continue;
+    let leftmost = nearest;
+    sourceDates.add(nearest);
     for (let i = before.length - 2; i >= 0; i--) {
       const prev = before[i];
+      if (dateRole(segment, prev) === "event") break;
       if (!coordinatedGap(segment, prev, leftmost)) break;
       sourceDates.add(prev);
       leftmost = prev;

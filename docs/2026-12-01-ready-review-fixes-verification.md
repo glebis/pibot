@@ -230,3 +230,63 @@ $ npm test                   # 173 files, 3672 tests passed
 - A sentence that coordinates dates with an unusual connector outside the small
   allow-list is conservatively skipped (never flagged), not guessed.
 - Activation/playback/live verification remain pending for every slice.
+
+## Final bounded association correction (2026-12-01, same handoff)
+
+An independent audit of `6d6b4a7` showed the re-audit section above **overstated**
+the fix: "nearest preceding non-anchor date" is positional, not an association, so
+the *nearest* date before an age label could still be a review or meeting date.
+Two concrete correct sentences were still falsely flagged:
+
+1. `As of 2026-11-28, the paper published on 2026-11-18 was reviewed on 2026-11-27 and is 10 days old.`
+   — old rule bound the label to the nearest date (`2026-11-27`, age 1) and flagged
+   the correct 10-day source.
+2. `As of 2026-11-28, the next meeting is 2026-12-01 and the source is 10 days old.`
+   — the clause states **no** explicit source publication date; the old rule bound
+   the label to the future meeting (`age -3`) and falsely warned.
+
+**Fix** (`src/core/fact-check.ts`, `anchoredAgeClaim` + new `dateRole`): an age
+label now binds to the date immediately before it **only when that date carries
+source/publication attribution** (source/paper/report/published/dated/… within a
+3-word-before / 2-word-after window). A date whose preceding words are an
+event/review/meeting/deadline word is an **event date** and is never a source,
+even when it is nearest; a date with no attribution is `other`. When the nearest
+date is not a `source`, the label is **skipped** rather than mis-associated. A
+coordinated list is still extended backward, but only across non-event dates.
+This is a bounded allow/deny vocabulary and hugging-word window, not an NLP
+truth engine; dates lacking explicit attribution are conservatively skipped.
+
+This supersedes the "every other earlier date is ignored" wording above: it is
+not that all ambiguous dates are excluded, but that a date is only counted as a
+source when attributively and positionally bound to a required age marker.
+
+Retained:
+- `As of 2026-11-28, the Nov 18 and Nov 19 sources are three days old.` still
+  flags `10d, 9d` (coordinated source group, wrong shared label).
+- `As of 2026-11-28, the Nov 18 source is 10 days old.` still accepted; the
+  review-date and scheduled-date fixtures remain accepted; the future-source
+  fixture remains flagged.
+
+**Tests** (red-before confirmed: the three new direct tests fail against `6d6b4a7`):
+- `src/core/fact-check.test.ts` — the two exact repro sentences and an
+  unattributed-date sentence all report `checked: 0`; an explicitly attributed
+  wrong age is still flagged (`10d`); the original Nov 18/19 mismatch and all
+  prior fixtures unchanged.
+
+### Checks (final association repair)
+
+```
+$ npx vitest run src/core/fact-check.test.ts src/durable/task-ledger.test.ts \
+    src/core/relative-date-guard.test.ts   # 3 files, 144 passed
+$ npm run typecheck          # exit 0
+$ git diff --check           # exit 0
+$ npm test                   # full suite (see commit)
+```
+
+### Residual risks (final association repair)
+
+- Attribution is a bounded English/Russian vocabulary plus a hugging-word window;
+  a source date described only by unusual phrasing is skipped, never flagged.
+- Still a *label* check against the named calendar only; publication dates and
+  source truth are not externally verified.
+- Activation/playback/live verification remain pending for every slice.

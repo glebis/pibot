@@ -265,6 +265,39 @@ describe("anchored age of dated sources (bd pibot-wr9m)", () => {
     expect(scanAnchoredAgeClaims(text, { now: NOV28, timeZone: BERLIN })).toMatchObject({ checked: 1, inconsistent: 0 });
   });
 
+  // final bounded-association fix (bd pibot-wr9m): the nearest preceding date is NOT automatically
+  // the source an age label describes. An intervening review/meeting date has no source
+  // attribution, so the clause is skipped instead of mis-associating the label with it.
+  it("skips the exact reviewed-paper sentence (review date after its source date)", () => {
+    const text = "As of 2026-11-28, the paper published on 2026-11-18 was reviewed on 2026-11-27 and is 10 days old.";
+    const claim = anchoredAgeClaim(text, { now: NOV28, timeZone: BERLIN });
+    // The nearest date before "10 days old" is the 2026-11-27 review (an event), so no source age
+    // is asserted and the correct 10-day age is not falsely flagged.
+    expect(claim).toBeUndefined();
+    expect(scanAnchoredAgeClaims(text, { now: NOV28, timeZone: BERLIN })).toMatchObject({ checked: 0, inconsistent: 0 });
+  });
+
+  it("skips the exact next-meeting sentence (no explicit source publication date)", () => {
+    const text = "As of 2026-11-28, the next meeting is 2026-12-01 and the source is 10 days old.";
+    const claim = anchoredAgeClaim(text, { now: NOV28, timeZone: BERLIN });
+    // The only date before the label is the future meeting; it is not a source date.
+    expect(claim).toBeUndefined();
+    expect(scanAnchoredAgeClaims(text, { now: NOV28, timeZone: BERLIN })).toMatchObject({ checked: 0, inconsistent: 0 });
+  });
+
+  it("skips a date with no source attribution rather than guessing", () => {
+    // "the 2026-11-18 finding" has no source/publication word, so its age is not asserted.
+    const text = "As of 2026-11-28, the 2026-11-18 finding is 10 days old.";
+    expect(scanAnchoredAgeClaims(text, { now: NOV28, timeZone: BERLIN })).toMatchObject({ checked: 0, inconsistent: 0 });
+  });
+
+  it("still flags a mismatched age when the source is explicitly attributed", () => {
+    const text = "As of 2026-11-28, the source published on 2026-11-18 is 3 days old.";
+    const check = scanAnchoredAgeClaims(text, { now: NOV28, timeZone: BERLIN });
+    expect(check).toMatchObject({ checked: 1, inconsistent: 1 });
+    expect(check.failures[0]).toContain("10d");
+  });
+
   it("keeps multi-source coordination but still flags the wrong shared age", () => {
     // Two sources sharing one label must both count; the wrong label is still caught.
     const wrong = "As of 2026-11-28, the Nov 18 and Nov 19 sources are three days old.";
