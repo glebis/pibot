@@ -64,8 +64,27 @@ describe("display geometry (bd pibot-0xpf.10)", () => {
     expect(normalizeRotation(90)).toBe(90);
     expect(normalizeRotation(-90)).toBe(270);
     expect(normalizeRotation(450)).toBe(90);
+    expect(normalizeRotation(360)).toBe(0);
     expect(normalizeRotation(undefined)).toBe(0);
-    expect(normalizeRotation(37)).toBe(0); // not a real rotation — don't guess
+  });
+
+  // review fix (bd pibot-0xpf.10): a 45° display matrix is NOT a quarter turn and must not be
+  // rounded into one — rounding advertised a portrait box for a landscape clip and claimed a
+  // rotation the source does not support.
+  it("does not round a non-quarter-turn angle into a fabricated rotation", () => {
+    expect(normalizeRotation(37)).toBeUndefined();
+    expect(normalizeRotation(45)).toBeUndefined();
+    expect(normalizeRotation(135)).toBeUndefined();
+    expect(() => deriveDisplayGeometry({ width: 320, height: 180, sampleAspectRatio: "1:1", durationSec: 1, rotation: 45 }))
+      .toThrow(/not a quarter turn/);
+    expect(() => uploadMetadata({ width: 320, height: 180, sampleAspectRatio: "1:1", durationSec: 1, rotation: 45 }))
+      .toThrow(/not a quarter turn/);
+  });
+
+  it("accepts quarter turns within a float tolerance but not real intermediate angles", () => {
+    expect(normalizeRotation(89.7)).toBe(90);
+    expect(normalizeRotation(270.4)).toBe(270);
+    expect(normalizeRotation(44.6)).toBeUndefined();
   });
 
   it("swaps the displayed box for a 90°/270° rotation so portrait stays portrait", () => {
@@ -84,6 +103,32 @@ describe("display geometry (bd pibot-0xpf.10)", () => {
   it("leaves a 180° rotation's box unchanged but records it", () => {
     const g = deriveDisplayGeometry({ width: 640, height: 360, sampleAspectRatio: "1:1", durationSec: 1, rotation: 180 });
     expect(g).toMatchObject({ displayWidth: 640, displayHeight: 360, rotation: 180 });
+  });
+
+  // review fix (bd pibot-0xpf.10): ffprobe's DAR describes the CODED (pre-rotation) frame, so a
+  // rotated portrait clip with SAR 1:1 and DAR 16:9 is consistent, not contradictory.
+  it("does not flag a rotated clip's pre-rotation DAR as contradictory", () => {
+    const rot90 = deriveDisplayGeometry({ width: 320, height: 180, sampleAspectRatio: "1:1", displayAspectRatio: "16:9", durationSec: 1, rotation: 90 });
+    expect(rot90).toMatchObject({ displayWidth: 180, displayHeight: 320, rotation: 90 });
+    expect(rot90.darMismatch).toBeUndefined();
+
+    const rot270 = deriveDisplayGeometry({ width: 320, height: 180, sampleAspectRatio: "1:1", displayAspectRatio: "16:9", durationSec: 1, rotation: 270 });
+    expect(rot270).toMatchObject({ displayWidth: 180, displayHeight: 320, rotation: 270 });
+    expect(rot270.darMismatch).toBeUndefined();
+  });
+
+  it("still flags a truly contradictory DAR after accounting for rotation", () => {
+    // coded 320x180 with SAR 1:1 is 16:9; a DAR of 4:3 is wrong for the coded frame even rotated.
+    const g = deriveDisplayGeometry({ width: 320, height: 180, sampleAspectRatio: "1:1", displayAspectRatio: "4:3", durationSec: 1, rotation: 90 });
+    expect(g.darMismatch).toContain("but DAR says 4:3");
+  });
+
+  it("compares SAR-and-rotation display geometry against the DAR consistently", () => {
+    // coded 720x480, SAR 32:27 → 853x480 (16:9); rotated 90° → 480x853 (≈9:16). ffprobe's DAR for
+    // such a stream is the coded 16:9, whose inverse is the displayed 9:16.
+    const g = deriveDisplayGeometry({ width: 720, height: 480, sampleAspectRatio: "32:27", displayAspectRatio: "16:9", durationSec: 30, rotation: 90 });
+    expect(g).toMatchObject({ displayWidth: 480, displayHeight: 853, rotation: 90 });
+    expect(g.darMismatch).toBeUndefined();
   });
 });
 
@@ -185,8 +230,25 @@ describe.skipIf(!hasFfmpeg)("synthetic local media probing (bd pibot-0xpf.10)", 
     execFileSync("ffmpeg", ["-v", "error", "-y", "-display_rotation", "90", "-i", make("rotated-src.mp4", "320x180"), "-c", "copy", rotated], { stdio: "ignore" });
     const probe = await probeVideoGeometry(rotated);
     expect(probe.rotation).toBe(90);
+    // ffprobe reports the pre-rotation DAR (16:9) for this stream; the rotated display box is
+    // 9:16 and must NOT be flagged as contradicting it (review fix).
+    expect(probe.displayAspectRatio).toBe("16:9");
+    expect(deriveDisplayGeometry(probe).darMismatch).toBeUndefined();
     const meta = uploadMetadata(probe);
     expect(meta).toMatchObject({ width: 180, height: 320, rotation: 90 });
     expect(meta.durationSec).toBeGreaterThan(0);
+    // the advertised metadata verifies against the same independent probe with no gaps
+    expect(verifyAdvertisedMetadata(meta, probe)).toEqual([]);
+  });
+
+  // review fix (bd pibot-0xpf.10): a real 45° display matrix must not be rounded into 90°.
+  it("refuses to fabricate a quarter turn for a real 45° display matrix", async () => {
+    const angled = path.join(dir, "angled-45.mp4");
+    execFileSync("ffmpeg", ["-v", "error", "-y", "-display_rotation", "45", "-i", make("angled-src.mp4", "320x180"), "-c", "copy", angled], { stdio: "ignore" });
+    const probe = await probeVideoGeometry(angled);
+    expect(probe.rotation).toBe(45);
+    // the actual upload geometry would be 320x180, never a fabricated 180x320 portrait
+    expect(() => deriveDisplayGeometry(probe)).toThrow(/not a quarter turn/);
+    expect(() => uploadMetadata(probe)).toThrow(/not a quarter turn/);
   });
 });

@@ -102,3 +102,77 @@ Focused regressions added (red-before/green-after where applicable):
   the calendar the text itself names; it does not verify that dates or sources are
   externally correct.
 - **Activation and live verification remain pending** for all five slices.
+
+## Independent audit repair (2026-12-01, same handoff)
+
+An independent audit at `ada4522` found all 3654 tests green but five
+production-function/real-file repros failing. Each is repaired here with a
+regression test; no broad rewrite, prior behavior retained. Branch
+`handoff/pibot-i94m-ready-review-fixes`; the seven earlier commits are preserved.
+
+| # | Finding | Bead | Result |
+| --- | --- | --- | --- |
+| 1 | `age-check` notice dropped by the owner-report cap | pibot-wr9m | fixed |
+| 2 | reference cap applied before already-visible refs were filtered | pibot-cida | fixed |
+| 3 | bare duration read as an age; later date read as a source | pibot-wr9m | fixed |
+| 4 | arbitrary rotation rounded to the nearest quarter turn | pibot-0xpf.10 | fixed |
+| 5 | rotated display ratio compared against the pre-rotation DAR | pibot-0xpf.10 | fixed |
+
+1. **`OWNER_NOTICE` now protects `⚠️ age-check:`** (`src/durable/task-ledger.ts`).
+   The appended age warning survives the head cap exactly like the fact-check
+   line. Test drives the real long-result `notify` path: five useful lines plus
+   an anchored-age mismatch still delivers the warning in exactly one notice,
+   bounded under 4000 chars.
+2. **`collectOwnerArtifactRefs` is unbounded; the cap moved after the
+   already-visible filter** (`src/durable/task-ledger.ts`). Refs carried by the
+   kept head no longer consume the 8-slot allowance, so a deliverable wikilink
+   after four head rows carrying two URLs each is still surfaced. When the cap
+   must drop refs, `ownerRefRank` favors local note paths / wikilinks / obsidian
+   links, then file-extension links, then ordinary web links (stable within a
+   class). Tests: the exact 2-URLs-per-row fixture, and 12 unseen refs stay ≤8
+   with the "more references omitted" note.
+3. **`AGE_LABEL_RE` requires the age marker (`old` / `назад`), and a source date
+   must precede a label** (`src/core/fact-check.ts`). "evaluated for 3 days" is a
+   duration, not an age, and a later "scheduled for 2026-12-01" date is not a
+   source. Both correct sentences are now accepted; the Nov 28 / Nov 18–19
+   stated-3 vs 10/9 mismatch fixture is retained.
+4. **`normalizeRotation` returns `undefined` for a non-quarter-turn angle**
+   (`src/core/media-geometry.ts`); `deriveDisplayGeometry` refuses such a probe
+   instead of fabricating a quarter turn. Quarter turns (90/180/270 and
+   `-90`/`360`/`450` equivalents) are accepted within a 1° float tolerance. The
+   transport catch then falls back to streaming-only metadata — truthful, still
+   an upload, never a document downgrade. Real 45° ffmpeg fixture plus transport
+   path test.
+5. **DAR is compared in the same frame as the displayed box**
+   (`src/core/media-geometry.ts`): under 90°/270° the coded DAR is inverted
+   before the check, so a real coded-320×180 / SAR 1:1 / DAR 16:9 / rotation-90
+   clip (display 180×320) no longer registers a false `darMismatch` and
+   `verifyAdvertisedMetadata` returns no gap. A truly contradictory DAR (e.g.
+   4:3 on a 16:9 coded frame) is still flagged. Tests cover 90/270, SAR+rotation,
+   and the real fixture.
+
+### Checks (repair)
+
+```
+$ npx vitest run src/core/fact-check.test.ts src/core/media-geometry.test.ts \
+    src/durable/task-ledger.test.ts src/transports/telegram.test.ts   # 4 files, 247 passed
+$ npm run typecheck          # exit 0
+$ git diff --check           # exit 0
+$ npm test                   # 173 files, 3668 tests passed
+```
+
+### Residual risks (unchanged by the repair)
+
+- **Client playback is still unverified.** These tests prove the advertised
+  metadata/probe contract and the no-fabrication refusals; they do not prove a
+  Telegram client plays the clip with that geometry. No production verifier
+  caller exists (`verifyAdvertisedMetadata` has no live consumer), so this is
+  not evidence of any transport outage. A live canary is still required.
+- **No live Telegram / provider call** was made.
+- **Activation, merge, and live verification remain pending** for every slice.
+
+### Note on dependencies
+
+The supervisor restored isolated `node_modules` in this worktree after the
+shared source dependencies disappeared; the repair keeps that isolation and does
+not recreate the old symlink or touch shared `node_modules`.

@@ -230,9 +230,11 @@ export function scanRelativeDateClaims(
 
 /** "as of DATE" / "по состоянию на DATE" — the reliable anchor an age is judged against. */
 const AS_OF_RE = /(?:^|[\s(\[])(?:as\s+of|по\s+состоянию\s+на|на)\s*:?\s*/giu;
-/** A stated age: "N days old" / "N-day-old", digits or a small spelled number (one..twelve). */
+/** A stated age: "N days old" / "N-day-old" / "N дней назад", digits or a small spelled number
+ *  (one..twelve). The age marker (old / назад) is REQUIRED: a bare "for 3 days" is a duration,
+ *  not the source's age, and must not be read as one (the reviewed false positive). */
 const AGE_NUMBER = String.raw`(\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)`;
-const AGE_LABEL_RE = new RegExp(String.raw`(?<![\p{L}\p{N}])${AGE_NUMBER}[\s-]*(?:days?|дн(?:я|ей|я)?)(?:\s+old|\s+назад)?(?![\p{L}\p{N}])`, "giu");
+const AGE_LABEL_RE = new RegExp(String.raw`(?<![\p{L}\p{N}])${AGE_NUMBER}[\s-]*(?:days?|дн(?:я|ей|я)?)(?:[\s-]+old|[\s-]+назад)(?![\p{L}\p{N}])`, "giu");
 const WORD_NUMBERS: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12 };
 function ageNumber(token: string): number {
   const key = token.toLowerCase();
@@ -266,12 +268,20 @@ export function anchoredAgeClaim(
   const asOfEnd = (asOfMatches[0].index ?? 0) + asOfMatches[0][0].length;
   const anchor = dates.find((d) => d.index >= asOfEnd && d.index - asOfEnd <= 24);
   if (!anchor) return undefined;
-  const sources = dates.filter((d) => d !== anchor && Math.abs(d.daysFromNow) <= 3660);
-  if (!sources.length) return undefined;
-  const statedAges = [...segment.matchAll(AGE_LABEL_RE)]
+  const ageMatches = [...segment.matchAll(AGE_LABEL_RE)];
+  const statedAges = ageMatches
     .map((m) => ageNumber(m[1]))
     .filter((n) => Number.isFinite(n) && n >= 0 && n <= 366);
   if (!statedAges.length) return undefined;
+  // A date is a SOURCE of a stated age only when a label textually follows it: "the Nov 18
+  // source is 10 days old". A later date with no age label after it ("the next review is
+  // scheduled for 2026-12-01") is a separate date, not a source — counting it produced a false
+  // age of -3 days for an otherwise correct sentence (review fix). Bare durations ("evaluated
+  // for 3 days") never form a label at all, so they cannot accuse a source.
+  const sources = dates.filter((d) => d !== anchor
+    && Math.abs(d.daysFromNow) <= 3660
+    && ageMatches.some((m) => (m.index ?? 0) > d.index));
+  if (!sources.length) return undefined;
   // anchor.daysFromNow is relative to `now`; derive the absolute day so source ages are
   // independent of the machine clock and depend only on the dates the text names.
   const todayDay = dayNumberOf(opts.now, opts);

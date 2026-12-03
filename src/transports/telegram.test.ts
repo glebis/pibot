@@ -273,6 +273,21 @@ describe("destination-aware delivery receipts (bd pibot-cida)", () => {
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 
+  // review fix (bd pibot-0xpf.10): a non-quarter-turn display matrix must not be rounded into a
+  // fabricated portrait box. The probe still uploads, but with streaming-only metadata.
+  it("does not advertise a fabricated quarter turn for a 45° rotated clip", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-video-"));
+    try {
+      const file = path.join(dir, "angled.mp4");
+      fs.writeFileSync(file, "mp4");
+      const sendVideo = vi.fn(async () => ({ message_id: 46, chat: { id: 42 }, video: { file_id: "v" } }));
+      const t = transportWithApi({ sendVideo });
+      (t as unknown as { probeVideo: unknown }).probeVideo = vi.fn(async () => ({ width: 320, height: 180, sampleAspectRatio: "1:1", durationSec: 1, rotation: 45 }));
+      await t.sendMedia("42", file);
+      expect(sendVideo).toHaveBeenCalledWith("42", expect.any(InputFile), { supports_streaming: true });
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it("does not silently downgrade a failed video send to a document", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pibot-video-"));
     try {

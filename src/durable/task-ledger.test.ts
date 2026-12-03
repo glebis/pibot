@@ -628,6 +628,34 @@ describe("durable task ledger", () => {
     } finally { await ledger.close(); }
   });
 
+  // review fix (bd pibot-wr9m): the age-check appended to a LONG result must reach the owner's
+  // actual notification, not be dropped by the owner-report cap.
+  it("delivers the age-check warning in the real notification for a long multi-line result", async () => {
+    const NOV28 = Date.UTC(2026, 10, 28, 9, 0);
+    const longResult = [
+      "Collected sources for the review.",
+      "useful line one",
+      "useful line two",
+      "useful line three",
+      "useful line four",
+      "useful line five with some trailing detail",
+      "",
+      "As of 2026-11-28, the Nov 18 and Nov 19 sources are three days old.",
+    ].join("\n");
+    const { r, notes } = runner(async () => longResult);
+    const ledger = await openTaskLedger({ runner: r, now: () => NOV28 });
+    try {
+      const t = await ledger.start(input);
+      const done = await until(() => ledger.get(t.id), (e) => e?.status === "done");
+      expect(done!.result).toContain("age-check");
+      await until(async () => notes.length, (n) => n === 1);
+      expect(notes).toHaveLength(1); // one notice, no extra send
+      expect(notes[0]).toContain("⚠️ age-check:");
+      expect(notes[0]).toContain("10d, 9d");
+      expect(notes[0].length).toBeLessThan(4000);
+    } finally { await ledger.close(); }
+  });
+
   it("does not present an unrewritable relative-date result as done", async () => {
     // A clause we cannot safely rewrite (blocked) must become partial, never ✅ done.
     const OCT26 = Date.UTC(2026, 9, 26, 7, 32);
@@ -1058,6 +1086,47 @@ describe("owner-facing task completion report (attention budget)", () => {
     // the raw URL may be cut from the body, but if surfaced as a reference it stays whole
     const refs = out.split("\n").filter((line) => line.includes("example.com"));
     for (const line of refs) if (line.startsWith("- ")) expect(line).toBe("- https://example.com/long/path/that/matters");
+    expect(out.length).toBeLessThan(4000);
+  });
+
+  // review fix (bd pibot-wr9m): the appended age-check line is a ledger disclosure and must
+  // survive the cap exactly like the fact-check line, even past five useful body lines.
+  it("keeps the appended age-check warning when the body exceeds the head cap", () => {
+    const head = "✅ Task done: **sources**";
+    const body = ["useful one", "useful two", "useful three", "useful four", "useful five"]
+      .concat(["⚠️ age-check: 1 of 1 anchored age claim(s) disagree with the calendar — e.g. \"As of 2026-11-28, the Nov 18 sources are three days old.\""])
+      .join("\n");
+    const out = ownerReport(head, body);
+    expect(out).toContain("⚠️ age-check:");
+    expect(out).toContain("three days old");
+    expect(out).toContain("useful four");
+    expect(out).toContain("task log"); // still bounded, still one notice
+    expect(out.length).toBeLessThan(4000);
+  });
+
+  // review fix (bd pibot-cida): references already visible in the kept head must not consume the
+  // 8-slot cap before a later deliverable is considered.
+  it("surfaces a deliverable wikilink even when kept lines already carry 8 URLs", () => {
+    const head = "✅ Task done: **12 repos**";
+    const lines: string[] = [];
+    for (let i = 0; i < 4; i++) lines.push(`row ${i} https://example.com/a${i} https://example.com/b${i}`);
+    lines.push("", "Sources live at [[Sources/complete-research]]");
+    const out = ownerReport(head, lines.join("\n"));
+    expect(out).toContain("[[Sources/complete-research]]");
+    // the four head rows already show their URLs; the reference block does not need to repeat them
+    expect(out).toContain("Artifacts:");
+    expect(out.length).toBeLessThan(4000);
+  });
+
+  it("bounds the reference list when far more unseen refs exist than the cap allows", () => {
+    const head = "✅ Task done: **many**";
+    const lines = Array.from({ length: 40 }, (_, i) => `detail ${i} ${"z".repeat(20)}`);
+    // 12 refs below the head all unseen; the cap keeps at most OWNER_REF_MAX and says so
+    for (let i = 0; i < 12; i++) lines.push(`- note [[Vault/Note ${i}]]`);
+    const out = ownerReport(head, lines.join("\n"));
+    expect(out).toContain("more references omitted");
+    const refLines = out.split("\n").filter((line) => line.startsWith("- [["));
+    expect(refLines.length).toBeLessThanOrEqual(8);
     expect(out.length).toBeLessThan(4000);
   });
 });

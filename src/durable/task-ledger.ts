@@ -326,8 +326,8 @@ const OWNER_REF_CHARS = 300;
 
 /** Blank lines, headings and horizontal rules crowd the budget without carrying content. */
 const OWNER_NON_CONTENT = /^\s*(?:#{1,6}(?:\s|$)|[-*_]{3,}\s*$)/;
-/** Ledger-authored disclosures that must survive the cap verbatim (cap notice, fact-check). */
-const OWNER_NOTICE = /^\s*(?:\[truncated:|⚠️ fact-check:)/;
+/** Ledger-authored disclosures that must survive the cap verbatim (cap notice, fact-check, age-check). */
+const OWNER_NOTICE = /^\s*(?:\[truncated:|⚠️ fact-check:|⚠️ age-check:)/;
 const OWNER_LIST_ITEM = /^\s*(?:[-*+•]|\d+[.)])\s+/;
 
 /** Drop blank/heading-only/rule lines; every line counts when nothing else is left. */
@@ -343,10 +343,23 @@ function ownerSafeCut(line: string, max: number): string {
   return `${cut || line.slice(0, max)}…`;
 }
 
+/** Deliverable artifacts the owner can open outrank incidental page links when a ref must be
+ *  dropped: local note paths, wikilinks and obsidian links (0), files linked by extension (1),
+ *  then ordinary web links (2). Stable within a class because the sort is on rank alone. */
+function ownerRefRank(ref: string): number {
+  if (/^(?:\[\[|obsidian:\/\/)/.test(ref) || /^\//.test(ref)) return 0;
+  if (/\.(?:md|txt|canvas|pdf|json|csv|png|jpe?g|mp4|mov|webm|m4a|mp3|ogg)(?:[?#]|\)|$)/i.test(ref)) return 1;
+  return 2;
+}
+
 /**
  * Artifact references carried by the FULL result text: markdown/HTTP links, wikilinks,
- * obsidian URIs and absolute local-note paths. Bounded, deduped, and never mutated — a link is
- * kept whole or omitted, so the owner report never ships a broken URL.
+ * obsidian URIs and absolute local-note paths. Deduped and never mutated — a link is kept whole
+ * or omitted, so the owner report never ships a broken URL.
+ *
+ * Deliberately UNBOUNDED: the caller drops refs already visible in the kept lines BEFORE the
+ * reference cap/budget is applied, so a memo whose first lines already carry several links can
+ * never consume the whole allowance and hide a later deliverable (review fix, task-ledger:377).
  */
 export function collectOwnerArtifactRefs(text: string): string[] {
   const found: Array<{ index: number; ref: string }> = [];
@@ -373,8 +386,7 @@ export function collectOwnerArtifactRefs(text: string): string[] {
   return found
     .sort((a, b) => a.index - b.index)
     .map((hit) => hit.ref)
-    .filter((ref) => (seen.has(ref) ? false : (seen.add(ref), true)))
-    .slice(0, OWNER_REF_MAX);
+    .filter((ref) => (seen.has(ref) ? false : (seen.add(ref), true)));
 }
 
 export function ownerReport(head: string, text: string): string {
@@ -409,8 +421,15 @@ export function ownerReport(head: string, text: string): string {
   const truncated = kept.length < body0.length || shortened;
 
   // Surface references that the head lines did not already carry (a link below the cut stays
-  // actionable). Refs are whole or omitted; the per-line cap never splits one.
-  const refs = collectOwnerArtifactRefs(text).filter((ref) => !kept.some((line) => line.includes(ref)));
+  // actionable). Filtering BEFORE the cap matters: earlier code capped the first 8 collected
+  // refs and only THEN dropped the ones already visible, so four kept lines carrying two links
+  // each could consume the entire allowance and hide a later deliverable (review fix). Refs are
+  // whole or omitted; the per-line cap never splits one.
+  const unseen = collectOwnerArtifactRefs(text).filter((ref) => !kept.some((line) => line.includes(ref)));
+  // When the cap must drop something, keep deliverable artifacts (note paths, wikilinks, obsidian
+  // links, file-extension URLs) ahead of incidental page links; source order within each class.
+  const ranked = [...unseen].sort((a, b) => ownerRefRank(a) - ownerRefRank(b));
+  const refs = ranked.slice(0, OWNER_REF_MAX);
   let refBlock = "";
   if (refs.length) {
     const keptRefs: string[] = [];
@@ -422,7 +441,7 @@ export function ownerReport(head: string, text: string): string {
     }
     if (keptRefs.length) {
       refBlock = `Artifacts:\n${keptRefs.map((ref) => `- ${ref}`).join("\n")}`;
-      if (keptRefs.length < refs.length) refBlock += "\n- (more references omitted)";
+      if (keptRefs.length < unseen.length) refBlock += "\n- (more references omitted)";
     }
   }
 

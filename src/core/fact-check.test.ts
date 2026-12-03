@@ -228,4 +228,24 @@ describe("anchored age of dated sources (bd pibot-wr9m)", () => {
     const text = "As of 2026-11-18, a source dated 2026-11-20 is 2 days old.";
     expect(scanAnchoredAgeClaims(text, { now: NOV28, timeZone: BERLIN })).toMatchObject({ checked: 1, inconsistent: 1 });
   });
+
+  // review fix (bd pibot-wr9m): a duration is not an age and a separate later date is not a
+  // source. Both of these correct sentences were previously flagged.
+  it("does not read a bare duration as the source's age", () => {
+    const text = "As of 2026-11-28, the paper published on 2026-11-18 was evaluated for 3 days.";
+    expect(scanAnchoredAgeClaims(text, { now: NOV28, timeZone: BERLIN })).toMatchObject({ checked: 0, inconsistent: 0 });
+  });
+
+  it("does not treat a later scheduled date as a source the age label describes", () => {
+    const text = "As of 2026-11-28, the 2026-11-18 paper is 10 days old and the next review is scheduled for 2026-12-01.";
+    const check = scanAnchoredAgeClaims(text, { now: NOV28, timeZone: BERLIN });
+    expect(check).toMatchObject({ checked: 1, inconsistent: 0 });
+  });
+
+  it("still flags the Nov 28 three-days-old label against Nov 18/19 (retained fixture)", () => {
+    const text = "As of 2026-11-28, the Nov 18 and Nov 19 sources are three days old.";
+    const check = scanAnchoredAgeClaims(text, { now: NOV28, timeZone: BERLIN });
+    expect(check).toMatchObject({ checked: 1, inconsistent: 1 });
+    expect(check.failures[0]).toContain("10d, 9d");
+  });
 });

@@ -58,10 +58,24 @@ export interface DisplayGeometry {
   rotation: number;
 }
 
-/** Normalize a display-matrix angle to the nearest quarter turn in [0, 360). */
-export function normalizeRotation(degrees: number | undefined): 0 | 90 | 180 | 270 {
-  if (!Number.isFinite(degrees)) return 0;
-  const normalized = ((Math.round((degrees as number) / 90) * 90) % 360 + 360) % 360;
+/** A display-matrix angle this close to a quarter turn is read as that quarter turn; anything
+ *  further off is UNSUPPORTED and never rounded into one (review fix). Encoders write exact
+ *  multiples of 90, so this tolerance only absorbs float representation, not real angles. */
+const ROTATION_TOLERANCE_DEGREES = 1;
+
+/**
+ * Normalize a display-matrix angle to the quarter turn it actually is, or `undefined` when the
+ * angle is a supported number but NOT a quarter turn. `undefined` as the INPUT means "no rotation
+ * data" and is upright (0). The distinction matters: rounding 45° to 90° would advertise a
+ * portrait box for a clip nobody asked to present portrait, i.e. fabricate a quarter turn. A
+ * caller that cannot honour an arbitrary angle must withhold geometry, not invent it.
+ */
+export function normalizeRotation(degrees: number | undefined): 0 | 90 | 180 | 270 | undefined {
+  if (!Number.isFinite(degrees)) return 0; // no rotation data → upright
+  const angle = degrees as number;
+  const nearestQuarter = Math.round(angle / 90) * 90;
+  if (Math.abs(angle - nearestQuarter) > ROTATION_TOLERANCE_DEGREES) return undefined;
+  const normalized = ((nearestQuarter % 360) + 360) % 360;
   return (normalized === 90 || normalized === 180 || normalized === 270 ? normalized : 0) as 0 | 90 | 180 | 270;
 }
 
@@ -127,7 +141,13 @@ export function deriveDisplayGeometry(probe: MediaProbe): DisplayGeometry {
   // Rotation is a DISPLAY operation applied after SAR: rotate the SAR-corrected frame by a
   // quarter turn, swapping width/height for 90°/270° so the advertised box matches what a
   // viewer actually sees (a portrait phone clip stored landscape+rotated stays portrait).
+  // A NON-quarter-turn display matrix is refused rather than rounded: we cannot express it in
+  // the Bot API's integer geometry, and inventing a quarter turn would mislabel the aspect
+  // ratio (review fix). Callers that catch this fall back to streaming-only, which is truthful.
   const rotation = normalizeRotation(probe.rotation);
+  if (rotation === undefined) {
+    throw new Error(`refused: display-matrix rotation ${probe.rotation}° is not a quarter turn; refusing to advertise geometry that would misrepresent the video`);
+  }
   const rotated = rotation === 90 || rotation === 270;
   const sarWidth = (probe.width * sar.num) / sar.den;
   const displayWidth = Math.max(1, Math.round(rotated ? probe.height : sarWidth));
@@ -137,8 +157,14 @@ export function deriveDisplayGeometry(probe: MediaProbe): DisplayGeometry {
   let darMismatch: string | undefined;
   const dar = parseRatio(probe.displayAspectRatio);
   if (dar) {
+    // ffprobe's DAR is computed from the CODED frame's SAR, i.e. BEFORE the display matrix turns
+    // it. Compare like with like: under a 90°/270° rotation the displayed ratio is the coded
+    // DAR's inverse, so invert the declared ratio too before the check. Comparing the rotated
+    // box against the unrotated DAR falsely flagged a perfectly consistent portrait clip whose
+    // DAR is 16:9, SAR 1:1 and rotation 90° (review fix). A truly contradictory DAR — wrong for
+    // the coded frame — still differs after this adjustment and is still flagged.
+    const declared = (rotation === 90 || rotation === 270) ? dar.den / dar.num : dar.num / dar.den;
     const derived = displayWidth / displayHeight;
-    const declared = dar.num / dar.den;
     if (Math.abs(derived - declared) / declared > 0.02) {
       darMismatch = `stream ${probe.width}x${probe.height} with SAR ${sar.num}:${sar.den}${rotation ? ` rotated ${rotation}°` : ""} displays as ${aspectRatio} (${displayWidth}x${displayHeight}), but DAR says ${dar.num}:${dar.den}`;
     }
