@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -16,7 +17,7 @@ import { OWNER_CHAT_ID, ownerChatKey } from "../test-fixtures.js";
 import { testTmpDir } from "../test-temp.js";
 import { transcriptionPolicyMarker } from "./transcription-policy.js";
 import type { CommsHooks } from "../plugins/agent-comms-plugin.js";
-import { TaskDeadlineError } from "../durable/task-ledger.js";
+import { TaskDeadlineError, taskDecisionKey } from "../durable/task-ledger.js";
 
 /** Extract the `draft_review` tool from the plugin the same way the session registers it. */
 function toolOf(ext: InlineExtension): ToolDefinition<any, any> {
@@ -4592,6 +4593,234 @@ describe("task decision replay identity (bd pibot-0xpf.5 review)", () => {
     } finally {
       await ledger.close();
       fs.rmSync(t.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("binds replay identity to the normalized text-option policy and cites the matching qid", async () => {
+    const t = makeBot();
+    const { openTaskLedger } = await import("../durable/task-ledger.js");
+    const ledger = await openTaskLedger({
+      runner: {
+        run: (task) => new Promise((_, reject) => {
+          if (task.signal.aborted) reject(new Error("aborted"));
+          task.signal.addEventListener("abort", () => reject(new Error("aborted")));
+        }),
+        notify: async () => {},
+      },
+      storageDir: t.dir,
+    });
+    (t.agents as unknown as { tasks: unknown }).tasks = ledger;
+    try {
+      const task = await ledger.start({ agentId: "assistant", chatKey: "mock:42", title: "review", instructions: "review the draft" });
+      const origin = { transport: "mock", chatId: "42" };
+      const run = { taskId: task.id, agentId: "assistant" } as never;
+      const ask = (spec: unknown) =>
+        (t.bot as unknown as { taskOwnerAsk(r: unknown, c: unknown, s: unknown): Promise<{ choice: string } | null> }).taskOwnerAsk(run, origin, spec);
+      const questions = (t.bot as unknown as { questions: { resolveCallback(a: string, ck?: string): unknown } }).questions;
+      const pushes = (text: string) => t.transport.pushed.filter((p) => p.chatId === "42" && p.opts.text === text).length;
+      // Tap the button on the most recent review card, so the answer is an explicit option choice
+      // (textOptionMatch only governs typed replies, not taps).
+      const tap = (label: string) => {
+        const card = t.transport.pushed.filter((p) => p.chatId === "42").at(-1)!.opts.card!;
+        questions.resolveCallback(card.buttons.find((b) => b.label === label)!.action, "mock:42");
+      };
+
+      const callerKey = "shared-review-key";
+      const base = { questionKey: callerKey, text: "Publish the draft?", options: ["Publish", "Cancel"], kind: "approval", approveOption: "Publish", timeoutMs: 5_000 };
+
+      // Default policy (textOptionMatch omitted ≡ true) answers Cancel.
+      const first = ask(base);
+      await vi.waitFor(() => expect(pushes("Publish the draft?")).toBe(1));
+      tap("Cancel");
+      await first;
+
+      // An explicit `false` policy is a DIFFERENT contract: it must ask fresh with its OWN key + qid,
+      // never resolve qidFor() to the earlier Cancel question (bd pibot-47lc review).
+      const second = ask({ ...base, textOptionMatch: false });
+      await vi.waitFor(() => expect(pushes("Publish the draft?")).toBe(2));
+      tap("Publish");
+      await second;
+
+      // Default and explicit `true` are the same contract: replay the recorded Cancel without a ping.
+      const replayDefault = await ask(base);
+      expect(replayDefault?.choice).toBe("Cancel");
+      const replayTrue = await ask({ ...base, textOptionMatch: true });
+      expect(replayTrue?.choice).toBe("Cancel");
+      expect(pushes("Publish the draft?")).toBe(2);
+
+      const entry = await ledger.get(task.id);
+      expect(entry?.decisions).toHaveLength(2);
+      const decisions = entry!.decisions!;
+      expect(new Set(decisions.map((d) => d.questionKey)).size).toBe(2);
+      // The Publish approval must cite its OWN recorded question, not the earlier Cancel one.
+      const cancel = decisions.find((d) => d.choice === "Cancel")!;
+      const publish = decisions.find((d) => d.choice === "Publish")!;
+      expect(publish.questionKey).not.toBe(cancel.questionKey);
+      expect(publish.qid).not.toBe(cancel.qid);
+    } finally {
+      await ledger.close();
+      fs.rmSync(t.dir, { recursive: true, force: true });
+    }
+  });
+
+  // The pre-existing (legacy) task-owner key was hashed from ONLY text/options/kind/approveOption.
+  // The `textOptionMatch` policy must be added to that hash only for the non-default `false`
+  // policy, so every record written before the field existed keeps its identity and still
+  // replays (bd pibot-47lc review follow-up). These seed the ACTUAL old JSON and drive the real
+  // taskOwnerAsk → QuestionBus/QuestionStore → TaskLedger path.
+  const LEGACY_SPEC = { text: "Publish the draft?", options: ["Publish", "Cancel"], kind: "approval", approveOption: "Publish" } as const;
+  const legacyKeyFor = (taskId: string, callerKey: string) => {
+    const legacyHash = createHash("sha256")
+      .update(JSON.stringify({ text: LEGACY_SPEC.text, options: LEGACY_SPEC.options, kind: LEGACY_SPEC.kind, approveOption: LEGACY_SPEC.approveOption }))
+      .digest("hex")
+      .slice(0, 16);
+    return taskDecisionKey(taskId, "mock:42", `caller:${callerKey}:${legacyHash}`);
+  };
+  const seedLegacyRecord = (dir: string, rec: Record<string, unknown>) => {
+    fs.writeFileSync(path.join(dir, "questions.json"), JSON.stringify({ records: [rec] }));
+  };
+
+  it("replays a settled LEGACY default-policy record without a fresh prompt and cites its qid", async () => {
+    const dir = testTmpDir("pibot-legacy-settled-");
+    const { openTaskLedger } = await import("../durable/task-ledger.js");
+    const ledger = await openTaskLedger({
+      runner: { run: (task) => new Promise((_, reject) => {
+        if (task.signal.aborted) reject(new Error("aborted"));
+        task.signal.addEventListener("abort", () => reject(new Error("aborted")));
+      }), notify: async () => {} },
+      storageDir: dir,
+    });
+    const task = await ledger.start({ agentId: "assistant", chatKey: "mock:42", title: "review", instructions: "review" });
+    try {
+      const callerKey = "legacy-review-key";
+      const questionKey = legacyKeyFor(task.id, callerKey);
+      const legacyQid = "qlegacy";
+      seedLegacyRecord(dir, {
+        snapshot: { qid: legacyQid, agentId: "assistant", canonicalChatId: "mock:42", question: LEGACY_SPEC.text, options: [...LEGACY_SPEC.options], revision: "sha256:legacy", createdAt: Date.now() - 1_000, pendingUntil: Date.now() + 600_000, status: "answered" },
+        spec: { ...LEGACY_SPEC, options: [...LEGACY_SPEC.options] },
+        questionKey,
+        answer: { choice: "Cancel", index: 1, via: "button" },
+        recordedAt: Date.now() - 1_000,
+      });
+      const t = makeBot(undefined, { dataDir: dir, agentsDir: dir });
+      (t.agents as unknown as { tasks: unknown }).tasks = ledger;
+      const origin = { transport: "mock", chatId: "42" };
+      const run = { taskId: task.id, agentId: "assistant" } as never;
+      const ask = (spec: unknown) =>
+        (t.bot as unknown as { taskOwnerAsk(r: unknown, c: unknown, s: unknown): Promise<{ choice: string } | null> }).taskOwnerAsk(run, origin, spec);
+      const pushes = () => t.transport.pushed.filter((p) => p.chatId === "42" && p.opts.text === LEGACY_SPEC.text).length;
+      const base = { questionKey: callerKey, ...LEGACY_SPEC, timeoutMs: 5_000 };
+
+      // Default (omitted ≡ true) must reuse the legacy identity, not ask again.
+      expect((await ask(base))?.choice).toBe("Cancel");
+      expect((await ask({ ...base, textOptionMatch: true }))?.choice).toBe("Cancel");
+      expect(pushes()).toBe(0);
+
+      const entry = await ledger.get(task.id);
+      expect(entry?.decisions).toHaveLength(1);
+      expect(entry?.decisions?.[0].qid).toBe(legacyQid);
+      expect(entry?.decisions?.[0].questionKey).toBe(questionKey);
+    } finally {
+      await ledger.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("joins a pending LEGACY default-policy record instead of re-presenting it", async () => {
+    const dir = testTmpDir("pibot-legacy-pending-");
+    const { openTaskLedger } = await import("../durable/task-ledger.js");
+    const ledger = await openTaskLedger({
+      runner: { run: (task) => new Promise((_, reject) => {
+        if (task.signal.aborted) reject(new Error("aborted"));
+        task.signal.addEventListener("abort", () => reject(new Error("aborted")));
+      }), notify: async () => {} },
+      storageDir: dir,
+    });
+    const task = await ledger.start({ agentId: "assistant", chatKey: "mock:42", title: "review", instructions: "review" });
+    try {
+      const callerKey = "legacy-pending-key";
+      const questionKey = legacyKeyFor(task.id, callerKey);
+      const legacyQid = "qpending";
+      seedLegacyRecord(dir, {
+        snapshot: { qid: legacyQid, agentId: "assistant", canonicalChatId: "mock:42", question: LEGACY_SPEC.text, options: [...LEGACY_SPEC.options], revision: "sha256:legacy", createdAt: Date.now(), pendingUntil: Date.now() + 600_000, status: "pending" },
+        spec: { ...LEGACY_SPEC, options: [...LEGACY_SPEC.options] },
+        questionKey,
+        recordedAt: Date.now(),
+      });
+      const t = makeBot(undefined, { dataDir: dir, agentsDir: dir });
+      (t.agents as unknown as { tasks: unknown }).tasks = ledger;
+      const origin = { transport: "mock", chatId: "42" };
+      const run = { taskId: task.id, agentId: "assistant" } as never;
+      const ask = (spec: unknown) =>
+        (t.bot as unknown as { taskOwnerAsk(r: unknown, c: unknown, s: unknown): Promise<{ choice: string } | null> }).taskOwnerAsk(run, origin, spec);
+      const questions = (t.bot as unknown as { questions: { resolveCallback(a: string, ck?: string): unknown } }).questions;
+      const pushes = () => t.transport.pushed.filter((p) => p.chatId === "42" && p.opts.text === LEGACY_SPEC.text).length;
+
+      const pending = ask({ questionKey: callerKey, ...LEGACY_SPEC, timeoutMs: 5_000 });
+      // A join adds a waiter to the existing lifecycle; it never pushes a second card.
+      expect(pushes()).toBe(0);
+      questions.resolveCallback(`q:${legacyQid}:1`, "mock:42");
+      expect((await pending)?.choice).toBe("Cancel");
+
+      const entry = await ledger.get(task.id);
+      expect(entry?.decisions).toHaveLength(1);
+      expect(entry?.decisions?.[0].qid).toBe(legacyQid);
+      expect(entry?.decisions?.[0].questionKey).toBe(questionKey);
+    } finally {
+      await ledger.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("treats an explicit textOptionMatch:false as a NEW contract, key and qid (legacy settled record reused)", async () => {
+    const dir = testTmpDir("pibot-legacy-false-");
+    const { openTaskLedger } = await import("../durable/task-ledger.js");
+    const ledger = await openTaskLedger({
+      runner: { run: (task) => new Promise((_, reject) => {
+        if (task.signal.aborted) reject(new Error("aborted"));
+        task.signal.addEventListener("abort", () => reject(new Error("aborted")));
+      }), notify: async () => {} },
+      storageDir: dir,
+    });
+    const task = await ledger.start({ agentId: "assistant", chatKey: "mock:42", title: "review", instructions: "review" });
+    try {
+      const callerKey = "legacy-false-key";
+      const questionKey = legacyKeyFor(task.id, callerKey);
+      const legacyQid = "qlegacyfalse";
+      seedLegacyRecord(dir, {
+        snapshot: { qid: legacyQid, agentId: "assistant", canonicalChatId: "mock:42", question: LEGACY_SPEC.text, options: [...LEGACY_SPEC.options], revision: "sha256:legacy", createdAt: Date.now() - 1_000, pendingUntil: Date.now() + 600_000, status: "answered" },
+        spec: { ...LEGACY_SPEC, options: [...LEGACY_SPEC.options] },
+        questionKey,
+        answer: { choice: "Cancel", index: 1, via: "button" },
+        recordedAt: Date.now() - 1_000,
+      });
+      const t = makeBot(undefined, { dataDir: dir, agentsDir: dir });
+      (t.agents as unknown as { tasks: unknown }).tasks = ledger;
+      const origin = { transport: "mock", chatId: "42" };
+      const run = { taskId: task.id, agentId: "assistant" } as never;
+      const ask = (spec: unknown) =>
+        (t.bot as unknown as { taskOwnerAsk(r: unknown, c: unknown, s: unknown): Promise<{ choice: string } | null> }).taskOwnerAsk(run, origin, spec);
+      const questions = (t.bot as unknown as { questions: { resolveCallback(a: string, ck?: string): unknown } }).questions;
+      const pushes = () => t.transport.pushed.filter((p) => p.chatId === "42" && p.opts.text === LEGACY_SPEC.text).length;
+      const tap = (label: string) => {
+        const card = t.transport.pushed.filter((p) => p.chatId === "42").at(-1)!.opts.card!;
+        questions.resolveCallback(card.buttons.find((b) => b.label === label)!.action, "mock:42");
+      };
+
+      // The tap-only policy is a distinct contract: ask fresh rather than replay the legacy Cancel.
+      const fresh = ask({ questionKey: callerKey, ...LEGACY_SPEC, textOptionMatch: false, timeoutMs: 5_000 });
+      await vi.waitFor(() => expect(pushes()).toBe(1));
+      tap("Publish");
+      expect((await fresh)?.choice).toBe("Publish");
+
+      const entry = await ledger.get(task.id);
+      expect(entry?.decisions).toHaveLength(1);
+      expect(entry?.decisions?.[0].questionKey).not.toBe(questionKey);
+      expect(entry?.decisions?.[0].qid).not.toBe(legacyQid);
+      expect(entry?.decisions?.[0].choice).toBe("Publish");
+    } finally {
+      await ledger.close();
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

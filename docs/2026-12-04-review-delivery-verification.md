@@ -7,9 +7,13 @@ account/protocol access expansion, or schedule/agent-prompt mutation. Synthetic
 drafts and mocked transports only. No private runtime, session, cascade or Telegram
 message was read.
 
-This receipt covers two passes on the same branch:
+This receipt covers three passes on the same branch:
 - **Pass 1** (commit `670be6f`): the draft-review host contract and route.
-- **Pass 2** (this pass): repairs for six independent audit findings against `670be6f`.
+- **Pass 2** (commit `827e0f6`): repairs for six independent audit findings against `670be6f`.
+- **Pass 3** (this pass): one confirmed follow-up integration defect — the task-owner ask
+  contract hash omitted the normalized text-option policy (see "Pass 3" below). The first
+  attempt added the policy unconditionally and shifted every legacy default-policy key
+  (P2, caught in review and fixed here); the fix is now conditional so old records replay.
 
 ## Finding and boundary
 
@@ -148,6 +152,66 @@ Test: `questions.test.ts` "does NOT join a same-keyed question from a different 
 "does not join or replay when the approval contract changed under the same key". Both
 scope scenarios are red-before: reverting to raw-key matching crosses scopes.
 
+## Pass 3 — task-owner ask contract hash omitted the text-option policy (P2)
+
+Confirmed against `827e0f6` by review, and independently reproduced here before fixing.
+
+**Defect.** `taskOwnerAsk` (`src/core/bot.ts`) computed its replay-identity
+`contractHash` from `text`, `options`, `kind` and `approveOption` only, while
+`QuestionBus.sameQuestionContract` also compares the normalized `textOptionMatch`
+policy. Two asks with the SAME caller key / text / options / approving option but a
+different typed-text policy therefore produced the SAME wrapped `questionKey`, even
+though the bus correctly treated the second as a fresh question (and assigned it a new
+`qid`). Because the ledger keys decisions by `questionKey` ("first decision per logical
+question wins", `task-ledger.ts`), the second question's answer either collapsed onto
+the first decision or made `qidFor(questionKey)` resolve to the first record's `qid`
+(`QuestionStore.findByKey` returns the insertion-first match) — so a new approval could
+be recorded citing the earlier question (or silently dropped as a duplicate).
+
+This is the general task-owner API boundary (`taskOwnerAsk`), not a draft-approval leak:
+the draft-review plugin always sets `textOptionMatch:false`, so the plugin's own path
+never hit it. It is still a real scoped-identity defect for any task caller that varies
+the policy under one caller key.
+
+**Fix (P2 follow-up: conditional inclusion).** The first attempt added the normalized
+policy unconditionally (`textOptionMatch: spec.textOptionMatch !== false`), which shifted
+the hash for EVERY legacy default-policy task key — an unchanged recorded `Cancel` then
+produced a second prompt (2 asks instead of 1). That is the P2 defect the review flagged.
+The corrected fix includes the policy ONLY for the non-default `false` policy:
+
+```ts
+…(spec.textOptionMatch === false ? { textOptionMatch: false } : {}),
+```
+
+Every record written before the field existed (and every default / explicit-`true` ask)
+keeps the exact pre-existing identity and still replays; a tap-only `false` policy stays a
+distinct key and `qid`. `sameQuestionContract` already treats default/`true` as equivalent
+and `false` as distinct, so the hash now matches its semantics on both edges.
+`answerForWithin`/`wasAskedWithin` compatibility is preserved: the scoped needle ends at
+`...:caller:<key>:`, and the plugin's constant `false` policy keeps its hash stable; a
+caller that mixes policies under one key becomes an ambiguous (≥2) prefix and those
+readers fail closed, unchanged from before.
+
+**Reproduction / regression.** Four real-path tests in `src/core/bot.test.ts`, all driving
+`taskOwnerAsk` → real `QuestionBus`/`QuestionStore` → real `TaskLedger` with a mocked
+transport:
+- "binds replay identity to the normalized text-option policy and cites the matching qid":
+  opens default then `false` under one caller key, records two distinct `questionKey`s and
+  proves each approval cites its own `qid`; default/`true` replay without a ping.
+- "replays a settled LEGACY default-policy record without a fresh prompt and cites its
+  qid": seeds the ACTUAL old-format `questions.json` key (hash of text/options/kind/
+  approveOption only) and asserts default + explicit `true` replay it with **0** pushes and
+  the legacy `qid`.
+- "joins a pending LEGACY default-policy record instead of re-presenting it": seeds an
+  old-format PENDING record and asserts the ask joins it (0 pushes) and the tap settles it.
+- "treats an explicit textOptionMatch:false as a NEW contract, key and qid (legacy settled
+  record reused)": seeds the old-format settled record and proves `false` asks fresh with
+  a different `questionKey`/`qid`.
+
+Red-before: with the unconditional hash restored, the two LEGACY default-policy tests fail
+(the settled one re-asks and returns a timeout instead of `Cancel`; the pending one pushes
+a second card, `1` instead of `0`); green-after with the conditional hash.
+
 ### Accessibility addendum (folded into 2/3)
 
 Labelling a chat message `message(bot_api) chat=other-private-chat id=372` is not an
@@ -194,15 +258,19 @@ The review route is exercised through the real `CAPABILITY_REGISTRY` →
   free text; ordinary numeric/name mapping unchanged.
 - `src/core/capabilities.test.ts` (+1 updated): `draft-review` opt-in, `ask`-gated, prompt
   carries complete-body / not-consent / typed-reply / corrected-once contract.
-- `src/core/bot.test.ts` (+1): finding-5 real-hook integration through `runLedgerTask`.
+- `src/core/bot.test.ts` (+5): finding-5 real-hook integration through `runLedgerTask`;
+  Pass-3 `taskOwnerAsk`→real `QuestionBus`/`QuestionStore`/ledger tests for distinct
+  keys/qids under a changed `textOptionMatch`, plus three seeded old-format-JSON regressions
+  (settled replay, pending join, `false` fresh contract) — all red-before under the
+  unconditional hash, green-after under the conditional one.
 
-All prior positive cases are kept; the suite grew from 3704 to 3727 tests.
+All prior positive cases are kept; the suite is at 3747 tests (Pass-3 adds four).
 
 ## Checks run
 
 ```
 $ npm run typecheck          # exit 0 (tsc --noEmit)
-$ npm test                   # 175 files, 3727 tests passed
+$ npm test                   # 175 files, 3747 tests passed
 $ git diff --check           # exit 0 (no whitespace errors)
 ```
 
@@ -233,3 +301,10 @@ Isolated dependencies were installed from the existing `package-lock.json`
 - Approval derivation remains structural (the exact approving option via a tap/poll). It
   does not, and cannot, authenticate the human behind a tap — same boundary as all owner
   questions.
+- **Pass-3 fix is scoped identity, not incident proof.** It corrects `taskOwnerAsk`'s
+  key/qid identity so a changed `textOptionMatch` policy cannot share or mis-cite a
+  decision, while leaving legacy/default/`true` records byte-identical so they replay. It
+  does not change the draft-review plugin's behaviour (it is always `false`) and does not
+  claim the natural incident solved. Behavior for two DIFFERENT caller contracts under one
+  raw key remains "ask fresh / fail closed", now with the ledger citing the correct
+  question.

@@ -4405,6 +4405,12 @@ export class PiBot implements HeartbeatHost {
       options: spec.options,
       kind: spec.kind ?? "question",
       approveOption: spec.approveOption ?? null,
+      // Normalized exactly like sameQuestionContract: default/true are equivalent. A typed-text
+      // policy change is a different question, so it must not share a key (and a qid) with the
+      // old contract — otherwise the ledger would cite the wrong canonical question id
+      // (bd pibot-47lc review). Included ONLY for the non-default `false` policy, so every
+      // record written before this field existed keeps its identity and still replays.
+      ...(spec.textOptionMatch === false ? { textOptionMatch: false } : {}),
     })).digest("hex").slice(0, 16);
     const callerKey = spec.questionKey?.trim();
     // Caller keys are namespaced too, never used as an arbitrary global journal key.
