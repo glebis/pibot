@@ -22,6 +22,7 @@ import { knowledgePlugin } from "../plugins/knowledge-plugin.js";
 import { linearPlugin } from "../plugins/linear-plugin.js";
 import { memoryPlugin } from "../plugins/memory-plugin.js";
 import { questionPlugin } from "../plugins/question-plugin.js";
+import { draftReviewPlugin } from "../plugins/draft-review-plugin.js";
 import { schedulerPlugin } from "../plugins/scheduler-plugin.js";
 import { tasksPlugin } from "../plugins/tasks-plugin.js";
 import type { TaskLedger } from "../durable/task-ledger.js";
@@ -47,6 +48,17 @@ import type { IntakeStore } from "./research-intake.js";
 import { LONG_AUDIO_RULE } from "./transcription-policy.js";
 
 export interface CapabilityAgent { id: string; dir: string; manifest: AgentManifest }
+/**
+ * The owner-question hook a session receives. It is callable and may also carry `answerFor`, the
+ * durable answer lookup by questionKey. Keeping the reader ON the hook (rather than as another
+ * positional argument) leaves the many existing `getOrCreateSession` call shapes — and the
+ * "spoken styler is last" invariant the voice tests rely on — untouched (bd pibot-47lc).
+ */
+export interface OwnerAsk {
+  (spec: QuestionSpec): Promise<QuestionAnswer | null>;
+  answerFor?: (questionKey: string) => QuestionAnswer | undefined;
+}
+
 export interface CapabilityContext {
   agent: CapabilityAgent;
   workspace: string;
@@ -62,7 +74,12 @@ export interface CapabilityContext {
   docsDir?: string;
   /** owner's Codex activity-report root (read-only; ~/Documents/Codex default) */
   codexReportsDir?: string;
-  ask?: (spec: QuestionSpec) => Promise<QuestionAnswer | null>;
+  ask?: OwnerAsk;
+  /** Durable answer lookup by questionKey (QuestionBus.answerFor). Lets the draft-review route
+   *  prove a prior revision was reported unreadable before allowing ONE corrected re-presentation
+   *  (bd pibot-47lc). Normally carried on `ask.answerFor`; a standalone field is also honoured.
+   *  Absent = the corrected path fails closed. */
+  answerFor?: (questionKey: string) => QuestionAnswer | undefined;
   comms?: CommsHooks;
   /** host-injected send hook for bot-identity Telegram sends */
   telegramSend?: TelegramSendHooks;
@@ -283,6 +300,23 @@ export const CAPABILITY_REGISTRY: readonly CapabilityDefinition[] = [
     id: "questions", defaultEnabled: true, tools: ["ask_user"],
     prompt: "ask_user renders 2–6 choices as tappable buttons or 7–10 as a poll and returns the owner's answer; include an `unsure` option when the owner may not know.",
     available: (ctx) => Boolean(ctx.ask), create: (ctx) => questionPlugin({ chat: ctx.chat, ask: ctx.ask! }),
+  },
+  {
+    id: "draft-review", defaultEnabled: false, tools: ["draft_review"],
+    prompt: [
+      "draft_review asks the owner to approve ONE exact draft before an explicit action (publish, send, post).",
+      "Always pass the readable draft text as `body`, or a reference the owner can open (a url, or an existing chat message referenced by protocol bot_api/mtproto and chat id). Never ask for approval when the owner has no readable draft: a raw message number, an API receipt, or a local file path alone is not a review copy.",
+      "Approval counts ONLY when the owner taps the exact approving option; a yes-like word, a timeout, or a free-text reply is feedback, not consent.",
+      "If the owner says they cannot see the draft, do not ask for publication again: re-present the SAME revision once with corrected:true and a readable body, then wait. A changed draft is a new revision and needs a fresh review.",
+    ].join(" "),
+    available: (ctx) => Boolean(ctx.ask),
+    create: (ctx) => draftReviewPlugin({
+      agentId: ctx.agent.id,
+      chat: ctx.chat,
+      ...(ctx.deliveryChat ? { deliveryChat: ctx.deliveryChat } : {}),
+      ask: ctx.ask!,
+      ...(ctx.answerFor ?? ctx.ask?.answerFor ? { readOwnerAnswer: ctx.answerFor ?? ctx.ask!.answerFor } : {}),
+    }),
   },
   {
     id: "telegram-send", defaultEnabled: false, tools: ["telegram_send", "telegram_chats"],

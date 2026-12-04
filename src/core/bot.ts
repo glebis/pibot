@@ -1532,18 +1532,23 @@ export class PiBot implements HeartbeatHost {
       ck,
       { transport: t.name, chatId },
       this.deps.scheduler,
-      (spec: QuestionSpec) => {
-        const voice=this.activeVoiceTurns.get(`${agentId}::${ck}`);
-        if(voice && !this.voiceBindings().some(b=>b.agentId===agentId&&b.chatKey===ck)) {voice.detached=true;return Promise.resolve(null);}
-        // a clarifying question can't wait for a tap mid-call: the agent asks it out loud instead
-        if(voice && voice.input.purpose!=='chat' && !voice.detached && spec.kind==='question') return Promise.resolve({choice:'',index:-1,via:'text',spoken:true});
-        if(voice && !voice.detached) { try { voice.input.onApprovalRequired?.(); } catch { voice.detached=true; } }
-        if(voice && !voice.detached) void Promise.resolve().then(()=>voice.input.onOutput?.("Please confirm this request in your existing chat. I will wait for your answer there.")).catch(()=>{voice.detached=true;});
-        // A delegated turn keeps the executor's capability identity but must ask the owner in the
-        // ORIGINAL invoking chat, not the executor's own bot dialog (bd pibot-0xpf.5 review).
-        const questionChat = opts.deliveryChat ?? { transport: t.name, chatId };
-        return this.questions.ask(agentId, questionChat, spec);
-      },
+      Object.assign(
+        (spec: QuestionSpec): Promise<QuestionAnswer | null> => {
+          const voice=this.activeVoiceTurns.get(`${agentId}::${ck}`);
+          if(voice && !this.voiceBindings().some(b=>b.agentId===agentId&&b.chatKey===ck)) {voice.detached=true;return Promise.resolve(null);}
+          // a clarifying question can't wait for a tap mid-call: the agent asks it out loud instead
+          if(voice && voice.input.purpose!=='chat' && !voice.detached && spec.kind==='question') return Promise.resolve({choice:'',index:-1,via:'text',spoken:true});
+          if(voice && !voice.detached) { try { voice.input.onApprovalRequired?.(); } catch { voice.detached=true; } }
+          if(voice && !voice.detached) void Promise.resolve().then(()=>voice.input.onOutput?.("Please confirm this request in your existing chat. I will wait for your answer there.")).catch(()=>{voice.detached=true;});
+          // A delegated turn keeps the executor's capability identity but must ask the owner in the
+          // ORIGINAL invoking chat, not the executor's own bot dialog (bd pibot-0xpf.5 review).
+          const questionChat = opts.deliveryChat ?? { transport: t.name, chatId };
+          return this.questions.ask(agentId, questionChat, spec);
+        },
+        // The durable answer lookup rides ON the ask hook (bd pibot-47lc) so no positional
+        // getOrCreateSession argument — and the "spoken styler is last" invariant — moves.
+        { answerFor: (key: string) => this.questions.answerFor(key) },
+      ),
       this.commsHooks(),
       async (transportName, filePath) => {
         if (transportName !== t.name) throw new Error("Avatar target does not match the invoking transport");
@@ -4032,8 +4037,12 @@ export class PiBot implements HeartbeatHost {
             { transport: "agent", chatId: fromAgent },
             this.deps.scheduler,
             // origin-chat routing for inter-agent questions: ask_user from a delegated
-            // turn renders in the chat the owner typed in; answers flow back here
-            (spec: QuestionSpec) => this.questions.ask(agentId, originChat, spec),
+            // turn renders in the chat the owner typed in; answers flow back here. The durable
+            // answer reader rides ON the hook (bd pibot-47lc) so no positional arg shifts.
+            Object.assign(
+              (spec: QuestionSpec) => this.questions.ask(agentId, originChat, spec),
+              { answerFor: (key: string) => this.questions.answerFor(key) },
+            ),
             this.commsHooks(),
             undefined,
             undefined,
@@ -4168,7 +4177,10 @@ export class PiBot implements HeartbeatHost {
     const taskGuard = transcriptionGuardForInstructions(run.instructions);
     const session = await this.deps.agents.getOrCreateSession(
       run.agentId, ck, { transport: "agent", chatId: `task-${run.taskId}` }, this.deps.scheduler,
-      (spec: QuestionSpec) => this.taskOwnerAsk(run, originChat, spec), this.taskCommsHooks(run, evidence),
+      Object.assign(
+        (spec: QuestionSpec) => this.taskOwnerAsk(run, originChat, spec),
+        { answerFor: (key: string) => this.questions.answerFor(key) },
+      ), this.taskCommsHooks(run, evidence),
       undefined, undefined, undefined, undefined, undefined,
       taskGuard ? [taskGuard] : [],
       originChat,

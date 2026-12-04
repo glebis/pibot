@@ -52,9 +52,13 @@ interface PendingQuestion {
   qid: string;
   agentId: string;
   chatKey: string;
+  /** caller-stable key when this question was keyed; lets an in-memory bus (no store) join it */
+  questionKey?: string;
   spec: QuestionSpec;
-  /** absent for a question restored from the journal after a restart: nobody is waiting in THIS process */
-  resolve?: (a: QuestionAnswer) => void;
+  /** Waiters attached to this question. Empty for a question restored from the journal after a
+   *  restart (nobody is waiting in THIS process). A keyed re-ask JOINS a live question by adding a
+   *  resolver here, so an unchanged review never cancels/recreates the lifecycle (bd pibot-47lc). */
+  resolvers: Array<(a: QuestionAnswer) => void>;
   timer?: NodeJS.Timeout;
   snapshot:QuestionSnapshot;
 }
@@ -104,9 +108,25 @@ export class QuestionBus {
         agentId: rec.snapshot.agentId,
         chatKey: rec.snapshot.canonicalChatId,
         spec: rec.spec,
+        resolvers: [],
         snapshot: rec.snapshot,
       });
     }
+  }
+
+  /**
+   * Attach a waiter to a question that is already on the owner's screen. Used when a keyed re-ask
+   * arrives for a live question (a repeated unchanged review): it joins the SAME lifecycle instead
+   * of cancelling and recreating it, so the owner is not pinged twice (bd pibot-47lc). Restored
+   * questions have no timer, so one is armed here against the question's original window.
+   */
+  private join(live: PendingQuestion): Promise<QuestionAnswer> {
+    return new Promise<QuestionAnswer>((resolve) => {
+      live.resolvers.push(resolve);
+      if (!live.timer) {
+        live.timer = setTimeout(() => this.expire(live.snapshot.qid), Math.max(0, live.snapshot.pendingUntil - Date.now()));
+      }
+    });
   }
 
   /** The durable answer for a question, whoever recorded it (used by a resumed turn). */
@@ -140,15 +160,14 @@ export class QuestionBus {
     if (key) {
       const prior = this.deps.store?.findByKey(key);
       if (prior?.answer) return { ...prior.answer };
-      const live = prior ? this.pending.get(prior.snapshot.qid) : undefined;
+      // Prefer the journal record; without a store (in-memory bus), match the key on the live entry.
+      const live = prior ? this.pending.get(prior.snapshot.qid) : [...this.pending.values()].find((p) => p.questionKey === key);
       // The message is already on the owner's screen and its window is still open:
-      // re-attach to it rather than asking a second time. Re-attaching is what makes
-      // a resumed task inherit the owner's pending decision (bd pibot-jciq).
-      if (live && live.snapshot.status === "pending" && live.snapshot.pendingUntil > Date.now() && !live.resolve) {
-        return await new Promise<QuestionAnswer>((resolve) => {
-          live.resolve = resolve;
-          live.timer = setTimeout(() => this.expire(live.snapshot.qid), Math.max(0, live.snapshot.pendingUntil - Date.now()));
-        });
+      // JOIN it rather than asking a second time. Joining is what makes a repeated unchanged
+      // review (or a resumed task) inherit the SAME pending lifecycle instead of a second ping
+      // (bd pibot-jciq, bd pibot-47lc).
+      if (live && live.snapshot.status === "pending" && live.snapshot.pendingUntil > Date.now()) {
+        return await this.join(live);
       }
       // The same logical question was already settled without an answer (it expired
       // while the process was down, or the owner dismissed/replaced it). Reporting the
@@ -170,7 +189,7 @@ export class QuestionBus {
         this.expire(qid);
         resolve({ choice: "", index: -1, via: "button", timedOut: true });
       }, timeoutMs);
-      this.pending.set(qid, { qid, agentId, chatKey, spec, resolve, timer, snapshot });
+      this.pending.set(qid, { qid, agentId, chatKey, ...(key ? { questionKey: key } : {}), spec, resolvers: [resolve], timer, snapshot });
       // Durable BEFORE the owner is asked: a crash between here and the push
       // leaves a recorded question, not a silently lost one.
       this.deps.store?.save({ snapshot: structuredClone(snapshot), spec: structuredClone(spec), questionKey: key, recordedAt: createdAt });
@@ -300,9 +319,11 @@ export class QuestionBus {
     if (p.timer) clearTimeout(p.timer);
     // Durable BEFORE the asking turn is woken: a crash right after the owner's tap
     // still leaves the answer on record for the resumed turn.
-    this.deps.store?.recordAnswer(qid, answer, { offline: p.resolve === undefined });
+    this.deps.store?.recordAnswer(qid, answer, { offline: p.resolvers.length === 0 });
     this.pending.delete(qid);p.snapshot.status='answered';this.emit(p.snapshot);
-    p.resolve?.({ ...answer });
+    // Every joined waiter gets the SAME answer: a repeated review that joined this lifecycle
+    // resolves exactly once, never a timeout.
+    for (const resolve of p.resolvers) resolve({ ...answer });
   }
 
   /** Mark a question expired and record it durably. */
@@ -314,10 +335,10 @@ export class QuestionBus {
     p.snapshot.status = 'expired';
     this.deps.store?.update(qid, { status: 'expired' });
     this.emit(p.snapshot);
-    p.resolve?.({ choice: "", index: -1, via: "button", timedOut: true });
+    for (const resolve of p.resolvers) resolve({ choice: "", index: -1, via: "button", timedOut: true });
   }
 
-  /** Drop a pending question (replaced/failed delivery); resolver gets timedOut */
+  /** Drop a pending question (replaced/failed delivery); resolvers get timedOut */
   private cancel(qid: string, replaced = false): void {
     const p = this.pending.get(qid);
     if (!p) return;
@@ -325,6 +346,6 @@ export class QuestionBus {
     this.pending.delete(qid);p.snapshot.status=replaced?'replaced':'cancelled';
     this.deps.store?.update(qid, { status: p.snapshot.status });
     this.emit(p.snapshot);
-    p.resolve?.({ choice: "", index: -1, via: "button", timedOut: true, replaced });
+    for (const resolve of p.resolvers) resolve({ choice: "", index: -1, via: "button", timedOut: true, replaced });
   }
 }

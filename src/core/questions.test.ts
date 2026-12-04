@@ -88,6 +88,22 @@ describe("QuestionBus buttons", () => {
     expect(bus.resolveCallback("q:doesnotexist:1")).toBeNull();
     expect(bus.resolveCallback("scd:xyz:ok")).toBeNull();
   });
+
+  it("joins a repeated keyed question to the same lifecycle instead of replacing it (bd pibot-47lc)", async () => {
+    const { bus, pushed } = makeBus();
+    const first = bus.ask("a1", CHAT, spec({ questionKey: "draft:rev1" }));
+    await vi.waitFor(() => expect(pushed).toHaveLength(1));
+    // a second identical keyed ask JOINS: no second message, still one pending question
+    const second = bus.ask("a1", CHAT, spec({ questionKey: "draft:rev1" }));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(pushed).toHaveLength(1);
+    expect(bus.pendingCount()).toBe(1);
+    // one tap answers BOTH waiters
+    const action = pushed[0].opts.card!.buttons[0].action;
+    expect(bus.resolveCallback(action)?.choice).toBe("client");
+    expect((await first)?.choice).toBe("client");
+    expect((await second)?.choice).toBe("client");
+  });
 });
 
 describe("QuestionBus polls", () => {

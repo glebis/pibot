@@ -81,6 +81,21 @@ describe("capability registry", () => {
     expect(resolveCapabilities(baseContext, [definition!], ["digest"]).ids).toEqual(["digest"]);
   });
 
+  it("keeps draft review opt-in and requires the owner-question route plus a readable draft", () => {
+    const definition = CAPABILITY_REGISTRY.find((item) => item.id === "draft-review");
+    expect(definition).toMatchObject({ defaultEnabled: false, tools: ["draft_review"] });
+    // the prompt is what a model follows: readable draft, structural approval, no re-ask loop
+    expect(definition?.prompt).toContain("readable draft");
+    expect(definition?.prompt).toContain("not consent");
+    expect(definition?.prompt).toContain("corrected:true");
+    expect(resolveCapabilities(baseContext, [definition!]).ids).toEqual([]); // opt-in only
+    // no ask hook => unavailable
+    expect(resolveCapabilities(baseContext, [definition!], ["draft-review"]).ids).toEqual([]);
+    const withAsk = resolveCapabilities({ ...baseContext, ask: vi.fn() } as unknown as CapabilityContext, [definition!], ["draft-review"]);
+    expect(withAsk.ids).toEqual(["draft-review"]);
+    expect(withAsk.tools).toContain("draft_review");
+  });
+
   it("contains every formerly advertised host plugin with its tools and prompt contract", () => {
     const expected = new Map<string, string[]>([
       ["agent-comms", ["agent_message", "agent_ask", "agent_list", "handoff"]],
