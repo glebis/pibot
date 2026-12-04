@@ -84,10 +84,11 @@ describe("capability registry", () => {
   it("keeps draft review opt-in and requires the owner-question route plus a readable draft", () => {
     const definition = CAPABILITY_REGISTRY.find((item) => item.id === "draft-review");
     expect(definition).toMatchObject({ defaultEnabled: false, tools: ["draft_review"] });
-    // the prompt is what a model follows: readable draft, structural approval, no re-ask loop
-    expect(definition?.prompt).toContain("readable draft");
+    // the prompt is what a model follows: complete readable body, structural approval, no re-ask loop
+    expect(definition?.prompt).toContain("COMPLETE draft text");
     expect(definition?.prompt).toContain("not consent");
     expect(definition?.prompt).toContain("corrected:true");
+    expect(definition?.prompt).toContain("typed reply");
     expect(resolveCapabilities(baseContext, [definition!]).ids).toEqual([]); // opt-in only
     // no ask hook => unavailable
     expect(resolveCapabilities(baseContext, [definition!], ["draft-review"]).ids).toEqual([]);

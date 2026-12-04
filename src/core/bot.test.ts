@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import type { AgentSession, ExtensionAPI, InlineExtension, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { PiBot } from "./bot.js";
 import type { AgentManager } from "./agent-manager.js";
 import type { EventLog } from "./events.js";
@@ -10,11 +10,21 @@ import type { Scheduler } from "./scheduler.js";
 import type { Config } from "../config.js";
 import type { ModelCascade } from "./cascade.js";
 import type { PushOptions, ReplyContext, Schedule, Transport, IncomingMedia, DeliveryReceipt } from "./types.js";
+import type { QuestionAnswer, QuestionSpec } from "./questions.js";
+import { draftReviewPlugin } from "../plugins/draft-review-plugin.js";
 import { OWNER_CHAT_ID, ownerChatKey } from "../test-fixtures.js";
 import { testTmpDir } from "../test-temp.js";
 import { transcriptionPolicyMarker } from "./transcription-policy.js";
 import type { CommsHooks } from "../plugins/agent-comms-plugin.js";
 import { TaskDeadlineError } from "../durable/task-ledger.js";
+
+/** Extract the `draft_review` tool from the plugin the same way the session registers it. */
+function toolOf(ext: InlineExtension): ToolDefinition<any, any> {
+  const factory = typeof ext === "function" ? ext : ext.factory;
+  const tools = new Map<string, ToolDefinition<any, any>>();
+  factory({ registerTool: (tool: ToolDefinition<any, any>) => tools.set(tool.name, tool), registerCommand: vi.fn(), on: vi.fn() } as unknown as ExtensionAPI);
+  return tools.get("draft_review")!;
+}
 
 // The /newagent wizard runs the LLM-backed ambiguity gate before creating the
 // agent. With no modelRuntime stub the SDK falls back to the machine's real
@@ -4585,6 +4595,78 @@ describe("task decision replay identity (bd pibot-0xpf.5 review)", () => {
     }
   });
 });
+
+describe("task draft-review corrected path uses the same scoped key (bd pibot-47lc review finding 5)", () => {
+  /**
+   * The real failure: draft-review holds its own raw key (draft-review:<digest>:g0). Inside a
+   * background task, taskOwnerAsk re-scopes it to task:<id>:owner:<chat>:caller:<raw>:<contractHash>.
+   * A corrected re-presentation then looked the unreadable answer up by the RAW key, found nothing,
+   * and reported not-a-repair even though the owner HAD said "can't see the draft". This drives the
+   * ACTUAL registered draft_review tool through the hook runLedgerTask attaches to the task session,
+   * with the real QuestionBus/QuestionStore.
+   */
+  it("records unreadable, then allows the bounded correction and replays a resumed repair", async () => {
+    const t = makeBot();
+    const { openTaskLedger } = await import("../durable/task-ledger.js");
+    const ledger = await openTaskLedger({
+      runner: {
+        run: (task) => t.bot.runLedgerTask(task as never) as never,
+        notify: async () => {},
+      },
+      storageDir: t.dir,
+    });
+    (t.agents as unknown as { tasks: unknown }).tasks = ledger;
+    const results: Record<string, { verdict: unknown; corrected?: boolean }> = {};
+    const questions = (t.bot as unknown as {
+      questions: { resolveCallback(a: string, ck?: string): unknown };
+    }).questions;
+    // The task's prompt drives the real registered tool through the REAL attached hook.
+    t.promptSpy.mockImplementation(async () => {
+      const hook = (t.agents.getOrCreateSession as ReturnType<typeof vi.fn>).mock.calls.at(-1)![4] as
+        ((spec: QuestionSpec) => Promise<QuestionAnswer | null>) & {
+          answerFor?: (key: string) => QuestionAnswer | undefined;
+          wasAsked?: (key: string) => boolean;
+        };
+      const tool = toolOf(draftReviewPlugin({ agentId: "assistant", chat: { transport: "mock", chatId: "42" }, ask: hook }));
+      const first = await tool.execute("t", { action: "publish the draft", body: "draft body" }, undefined, undefined, {} as never);
+      results.first = first.details as { verdict: unknown };
+      const corrected = await tool.execute("t", { action: "publish the draft", body: "draft body", corrected: true }, undefined, undefined, {} as never);
+      results.corrected = corrected.details as { verdict: unknown; corrected?: boolean };
+      const replay = await tool.execute("t", { action: "publish the draft", body: "draft body", corrected: true }, undefined, undefined, {} as never);
+      results.replay = replay.details as { verdict: unknown; corrected?: boolean };
+    });
+    try {
+      const task = await ledger.start({ agentId: "assistant", chatKey: "mock:42", title: "draft", instructions: "review the draft" });
+      const pushes = (needle: string) => t.transport.pushed.filter((p) => p.chatId === "42" && p.opts.text.includes(needle)).length;
+
+      // 1) first review: owner taps "Can't see the draft"
+      await vi.waitFor(() => expect(pushes("Draft review — publish the draft")).toBe(1));
+      const firstCard = t.transport.pushed.filter((p) => p.chatId === "42").at(-1)!.opts.card!;
+      questions.resolveCallback(firstCard.buttons.find((b) => b.label === "Can't see the draft")!.action, "mock:42");
+
+      // 2) corrected re-presentation must be ALLOWED (task-scoped key, not the raw key)
+      await vi.waitFor(() => expect(pushes("Corrected re-presentation")).toBe(1));
+      const correctedCard = t.transport.pushed.filter((p) => p.chatId === "42").at(-1)!.opts.card!;
+      questions.resolveCallback(correctedCard.buttons.find((b) => b.label === "Publish")!.action, "mock:42");
+
+      // let the run settle, then assert the recorded verdicts and single correction
+      for (let i = 0; i < 300; i++) {
+        const entry = await ledger.get(task.id);
+        if (entry && entry.status !== "queued" && entry.status !== "running") break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(results.first).toMatchObject({ verdict: "unreadable" });
+      expect(results.corrected).toMatchObject({ verdict: "approved", corrected: true });
+      // 3) a resumed identical corrected request replays the recorded approval, no re-presentation
+      expect(results.replay).toMatchObject({ verdict: "approved", corrected: true });
+      expect(pushes("Corrected re-presentation")).toBe(1);
+    } finally {
+      await ledger.close();
+      fs.rmSync(t.dir, { recursive: true, force: true });
+    }
+  });
+});
+
 
 describe("task decision persistence failures are surfaced (bd pibot-0xpf.5 review)", () => {
   it("does not continue as though a rejected decision were durable", async () => {

@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { QuestionBus, type QuestionSpec } from "./questions.js";
+import { QuestionStore } from "./question-store.js";
 import type { ChatRef, Transport } from "./types.js";
 
 const CHAT: ChatRef = { transport: "mock", chatId: "42" };
@@ -103,6 +107,84 @@ describe("QuestionBus buttons", () => {
     expect(bus.resolveCallback(action)?.choice).toBe("client");
     expect((await first)?.choice).toBe("client");
     expect((await second)?.choice).toBe("client");
+  });
+
+  it("does NOT join a same-keyed question from a different scope or with a changed contract (bd pibot-47lc review)", async () => {
+    const { bus, pushed } = makeBus();
+    const first = bus.ask("a1", CHAT, spec({ questionKey: "shared-key" }));
+    await vi.waitFor(() => expect(pushed).toHaveLength(1));
+    // same raw key, DIFFERENT chat: a caller-key collision must not join another chat's question
+    const otherChat = { transport: "mock", chatId: "99" } as ChatRef;
+    const other = bus.ask("a1", otherChat, spec({ questionKey: "shared-key" }));
+    await vi.waitFor(() => expect(bus.pendingSnapshots().filter((s) => s.canonicalChatId === "mock:99")).toHaveLength(1));
+    // the first chat's tap resolves only the first
+    expect(bus.resolveCallback(pushed[0].opts.card!.buttons[0].action, "mock:42")?.choice).toBe("client");
+    expect((await first)?.choice).toBe("client");
+    // the other chat is still pending on its own lifecycle
+    expect(bus.pendingSnapshots().some((s) => s.canonicalChatId === "mock:99" && s.status === "pending")).toBe(true);
+    bus.cancelPending("mock:99");
+    await other;
+  });
+
+  it("never replays another scope's answer for a colliding key (durable store) (bd pibot-47lc review)", async () => {
+    const storeFile = path.join(os.tmpdir(), `pibot-qscope-${process.pid}-${Date.now()}.json`);
+    const store = new QuestionStore(storeFile);
+    const tr = { push: vi.fn(async () => ({ messageId: 1 })) };
+    const bus = new QuestionBus({ getTransport: () => tr as never, store });
+    const chatA = { transport: "mock", chatId: "42" } as ChatRef;
+    const chatB = { transport: "mock", chatId: "43" } as ChatRef;
+    const key = "shared-draft-key";
+    // A answers an approval in chat A
+    const a = bus.ask("agentA", chatA, spec({ questionKey: key, options: ["Publish", "Cancel"], kind: "approval", approveOption: "Publish", textOptionMatch: false }));
+    await vi.waitFor(() => expect(tr.push).toHaveBeenCalledTimes(1));
+    const qidA = bus.pendingSnapshots().find((s) => s.canonicalChatId === "mock:42")!.qid;
+    bus.resolveCallback(`q:${qidA}:0`, "mock:42");
+    expect((await a)?.choice).toBe("Publish");
+    // B reuses the SAME raw key but is a different scope: it must ASK, not replay A's approval
+    const b = bus.ask("agentB", chatB, spec({ questionKey: key, options: ["Publish", "Cancel"], kind: "approval", approveOption: "Publish", textOptionMatch: false }));
+    await vi.waitFor(() => expect(tr.push).toHaveBeenCalledTimes(2));
+    const qidB = bus.pendingSnapshots().find((s) => s.canonicalChatId === "mock:43")!.qid;
+    bus.resolveCallback(`q:${qidB}:1`, "mock:43");
+    expect((await b)?.choice).toBe("Cancel"); // B's own answer, not A's
+    fs.rmSync(storeFile, { force: true });
+  });
+
+  it("does not join or replay when the approval contract changed under the same key", async () => {
+    const storeFile = path.join(os.tmpdir(), `pibot-qcontract-${process.pid}-${Date.now()}.json`);
+    const store = new QuestionStore(storeFile);
+    const tr = { push: vi.fn(async () => ({ messageId: 1 })) };
+    const bus = new QuestionBus({ getTransport: () => tr as never, store });
+    const key = "approval-key";
+    const first = bus.ask("a1", CHAT, spec({ questionKey: key, options: ["Publish", "Cancel"], kind: "approval", approveOption: "Publish", textOptionMatch: false }));
+    await vi.waitFor(() => expect(tr.push).toHaveBeenCalledTimes(1));
+    const qid = bus.pendingSnapshots()[0].qid;
+    bus.resolveCallback(`q:${qid}:0`, "mock:42");
+    expect((await first)?.choice).toBe("Publish");
+    // Same key + text + options but a DIFFERENT approving option is a different contract.
+    const second = bus.ask("a1", CHAT, spec({ questionKey: key, options: ["Publish", "Cancel"], kind: "approval", approveOption: "Cancel", textOptionMatch: false }));
+    await vi.waitFor(() => expect(tr.push).toHaveBeenCalledTimes(2)); // asked again, not replayed
+    bus.cancelPending("mock:42");
+    await second;
+    fs.rmSync(storeFile, { force: true });
+  });
+
+  it("records a typed reply as free text (no option match) when textOptionMatch is false (bd pibot-47lc review)", async () => {
+    const { bus } = makeBus();
+    const pending = bus.ask("a1", CHAT, spec({ options: ["Publish", "Cancel"], kind: "approval", approveOption: "Publish", textOptionMatch: false }));
+    // "Publish? No, do not publish" begins with the label but must be recorded as free text.
+    expect(bus.answerViaText("mock:42", "Publish? No, do not publish")).toBe(true);
+    const a = await pending;
+    expect(a).toMatchObject({ choice: "Publish? No, do not publish", index: -1, via: "text" });
+  });
+
+  it("still maps a numeric/name reply to options for ordinary questions (default unchanged)", async () => {
+    const { bus } = makeBus();
+    const byNumber = bus.ask("a1", CHAT, spec());
+    expect(bus.answerViaText("mock:42", "1")).toBe(true);
+    expect((await byNumber)?.choice).toBe("client");
+    const byName = bus.ask("a1", CHAT, spec());
+    expect(bus.answerViaText("mock:42", "personal please")).toBe(true);
+    expect((await byName)?.choice).toBe("personal");
   });
 });
 

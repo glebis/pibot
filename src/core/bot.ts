@@ -1547,7 +1547,7 @@ export class PiBot implements HeartbeatHost {
         },
         // The durable answer lookup rides ON the ask hook (bd pibot-47lc) so no positional
         // getOrCreateSession argument — and the "spoken styler is last" invariant — moves.
-        { answerFor: (key: string) => this.questions.answerFor(key) },
+        { answerFor: (key: string) => this.questions.answerFor(key), wasAsked: (key: string) => this.questions.wasAsked(key) },
       ),
       this.commsHooks(),
       async (transportName, filePath) => {
@@ -4041,7 +4041,7 @@ export class PiBot implements HeartbeatHost {
             // answer reader rides ON the hook (bd pibot-47lc) so no positional arg shifts.
             Object.assign(
               (spec: QuestionSpec) => this.questions.ask(agentId, originChat, spec),
-              { answerFor: (key: string) => this.questions.answerFor(key) },
+              { answerFor: (key: string) => this.questions.answerFor(key), wasAsked: (key: string) => this.questions.wasAsked(key) },
             ),
             this.commsHooks(),
             undefined,
@@ -4160,6 +4160,13 @@ export class PiBot implements HeartbeatHost {
     await this.started;
     const originChat = this.splitChatKey(run.chatKey);
     const ck = `agent::${run.agentId}::task-${run.taskId}`;
+    // The task's owner-question namespace, the SAME one taskOwnerAsk wraps every key in
+    // (task:<id>:owner:<chat>:caller:<key>:<contractHash>). The durable answer reader must translate
+    // through it too, or a plugin that holds only its own raw key (e.g. draft-review's generation-0
+    // "unreadable" answer) can never find the recorded answer after the key was re-scoped and the
+    // corrected-repair path reports not-a-repair (bd pibot-47lc review finding 5).
+    const ownerChatKey = `${originChat.transport}:${originChat.chatId}`;
+    const taskAnswerScope = `task:${run.taskId}:owner:${ownerChatKey}`;
     // Correlated evidence for THIS task only (bd pibot-jiqv): a delegate reply is recorded when
     // the task's own session delegates. Nothing is inferred from disk or siblings. Evidence
     // arriving after the run is appended silently — never a second notification. The per-task
@@ -4179,7 +4186,12 @@ export class PiBot implements HeartbeatHost {
       run.agentId, ck, { transport: "agent", chatId: `task-${run.taskId}` }, this.deps.scheduler,
       Object.assign(
         (spec: QuestionSpec) => this.taskOwnerAsk(run, originChat, spec),
-        { answerFor: (key: string) => this.questions.answerFor(key) },
+        // Translate the caller's raw key through the SAME task namespace taskOwnerAsk wraps it in,
+        // so a plugin reading back its own recorded answer (e.g. draft-review's unreadable answer
+        // before a bounded correction) finds it after the key was re-scoped. The raw global lookup
+        // is deliberately NOT a fallback: it would read another task's/scope's answer
+        // (bd pibot-47lc review finding 5).
+        { answerFor: (key: string) => this.questions.answerForWithin(taskAnswerScope, key.trim()), wasAsked: (key: string) => this.questions.wasAskedWithin(taskAnswerScope, key.trim()) },
       ), this.taskCommsHooks(run, evidence),
       undefined, undefined, undefined, undefined, undefined,
       taskGuard ? [taskGuard] : [],

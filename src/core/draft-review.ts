@@ -30,8 +30,25 @@ import * as path from "node:path";
 import type { QuestionAnswer } from "./questions.js";
 
 export const DRAFT_ACTION_MAX = 200;
-/** Bound on the inline review copy so one message stays readable on the safe surface. */
-export const DRAFT_BODY_LIMIT = 3000;
+/**
+ * Upper bound on the draft text itself. It is set BELOW the total message budget so that a body
+ * that is individually within range can still push the WHOLE rendered message (heading, revision,
+ * reference, controls) over the transport limit — the total check is then a real gate, not dead
+ * code. bd pibot-47lc review findings 3 + 4.
+ */
+export const DRAFT_BODY_LIMIT = 3500;
+/** Bound on a caller-supplied revision label shown to the owner. */
+export const DRAFT_REVISION_MAX = 80;
+/** Bound on a reference value (path/URL/message id) and its chat label. */
+export const DRAFT_REFERENCE_VALUE_MAX = 300;
+export const DRAFT_REFERENCE_CHAT_MAX = 80;
+/**
+ * Total budget for the WHOLE rendered review message (heading + action + revision + reference +
+ * the complete body + instruction). Telegram truncates a message above 4000 chars; truncating a
+ * review would silently hide essential text, so an over-budget review is refused before it is
+ * asked rather than sent and cut. bd pibot-47lc review finding 4.
+ */
+export const DRAFT_TEXT_BUDGET = 4000;
 /** The ONE option that authorizes the action. Approval is never inferred from wording. */
 export const DRAFT_APPROVE_OPTION = "Publish";
 export const DRAFT_UNREADABLE_OPTION = "Can't see the draft";
@@ -109,6 +126,7 @@ export function validateDraftReference(reference: DraftReferenceInput): Referenc
     return { ok: false, reason: "an artifact reference must name its kind (file, url or message)" };
   }
   const value = typeof reference.value === "string" ? reference.value.trim() : "";
+  if (value.length > DRAFT_REFERENCE_VALUE_MAX) return { ok: false, reason: `a reference value is too long (max ${DRAFT_REFERENCE_VALUE_MAX} characters)` };
   switch (reference.kind) {
     case "file": {
       if (!value || value.includes("\0")) return { ok: false, reason: "a file reference needs a path" };
@@ -143,6 +161,7 @@ export function validateDraftReference(reference: DraftReferenceInput): Referenc
       }
       const chat = reference.chat?.trim();
       if (!chat) return { ok: false, reason: "a message reference must name the chat the id belongs to" };
+      if (chat.length > DRAFT_REFERENCE_CHAT_MAX) return { ok: false, reason: `a message reference chat label is too long (max ${DRAFT_REFERENCE_CHAT_MAX} characters)` };
       if (!/^[1-9][0-9]*$/.test(value)) return { ok: false, reason: "a message reference needs a positive numeric message id" };
       return { ok: true, label: `message(${protocol}) chat=${chat} id=${value}`, canonical: `message\u0000${protocol}\u0000${chat}\u0000${value}` };
     }
@@ -154,6 +173,13 @@ export function validateDraftReference(reference: DraftReferenceInput): Referenc
 /**
  * Build the presentation for one draft review. Fails honestly (ok:false) when there is
  * nothing the owner can actually read — before any verdict question is asked.
+ *
+ * The review copy is the bounded draft BODY, which is the exact text the owner reads and whose
+ * hash is the revision identity. A reference (url/file/message) is SUPPLEMENTARY evidence only:
+ * none of them can bind the immutable content the owner approves (a URL/file/message body can
+ * change while keeping the locator, and a raw chat/message id cannot be shown to be openable), so
+ * a reference ALONE is refused rather than trusted. This is deliberately smaller than an
+ * unverifiable reference contract (bd pibot-47lc review findings 2 + 3 + accessibility).
  */
 export function buildDraftPresentation(request: DraftReviewRequest): DraftPresentation {
   const action = typeof request?.action === "string" ? request.action.trim() : "";
@@ -165,50 +191,74 @@ export function buildDraftPresentation(request: DraftReviewRequest): DraftPresen
   if (request.reference !== undefined) {
     const result = validateDraftReference(request.reference);
     if (!result.ok) return { ok: false, reason: result.reason, action };
+    // Only a URL the owner can actually open is acceptable as SUPPLEMENTARY provenance. A
+    // host-local file path is not openable from the chat, and a bare chat/message id is not a
+    // clickable link and cannot be shown to reference the right namespace — labelling them "draft
+    // reference" would falsely imply the owner can read them (bd pibot-47lc accessibility review).
+    if (request.reference.kind !== "url") {
+      return {
+        ok: false,
+        reason: request.reference.kind === "file"
+          ? "a local file path is not a link the owner can open in the chat; include the full draft text instead (the path is not shown as a review copy)"
+          : "a chat message id is not a clickable link the owner can open and cannot be shown to reference the right namespace; include the full draft text instead",
+        action,
+      };
+    }
     reference = result;
   }
 
-  if (!rawBody && !reference) {
-    return { ok: false, reason: "a draft review needs the draft text or an accessible artifact reference before a verdict can be asked", action };
+  // The readable body is the review copy and the host-verifiable content identity. A reference
+  // alone never proves the owner can read (or that the content is unchanged), so it is refused.
+  if (!rawBody) {
+    return { ok: false, reason: "a draft review needs the complete draft text as `body`; an artifact reference is only supplementary and cannot be approved as the review copy", action };
   }
-  // A host-local path is not a readable review copy on its own: keep it as supplementary
-  // evidence, but require actual text or a reference the owner can open.
-  if (!rawBody && reference && reference.canonical.startsWith("file\u0000")) {
-    return { ok: false, reason: "a local file path alone is not a readable review copy; include the draft text (or a url/message reference the owner can open)", action };
-  }
-
-  // Essential text longer than one readable message cannot be reviewed from a truncated
-  // body; require an openable reference instead of silently dropping the rest.
-  if (rawBody.length > DRAFT_BODY_LIMIT && !reference) {
+  // Never silently drop part of the draft. An over-long body is refused before asking rather than
+  // truncated, and a reference does NOT rescue it (that would hide essential text behind a
+  // non-openable locator). bd pibot-47lc review finding 3.
+  if (rawBody.length > DRAFT_BODY_LIMIT) {
     return {
       ok: false,
-      reason: `the draft is longer than ${DRAFT_BODY_LIMIT} characters; provide a url/message reference the owner can open (or a shorter body) so the full draft can be reviewed`,
+      reason: `the draft is longer than ${DRAFT_BODY_LIMIT} characters; shorten it to a reviewable body (a reference is only supplementary and cannot stand in for the text)`,
       action,
     };
   }
-  const body = rawBody.length > DRAFT_BODY_LIMIT
-    ? `${rawBody.slice(0, DRAFT_BODY_LIMIT)}\n\n…(draft truncated at ${DRAFT_BODY_LIMIT} characters; full draft: ${reference!.label})`
-    : rawBody || undefined;
+  const body = rawBody;
+
+  const callerRevisionRaw = typeof request.revision === "string" ? request.revision.trim() : "";
+  if (callerRevisionRaw.length > DRAFT_REVISION_MAX) {
+    return { ok: false, reason: `the revision label is too long (max ${DRAFT_REVISION_MAX} characters)`, action };
+  }
+  const callerRevision = callerRevisionRaw;
 
   const format: DraftFormat = request.format === "rich" ? "rich" : "plain";
-  // The content hash is over the UNDERLYING draft (text + reference), never over the
-  // presentation shape, so a corrected plain-text re-presentation keeps the same revision.
-  const contentHash = sha256(JSON.stringify({ body: rawBody || null, reference: reference ? reference.canonical : null }));
-  const callerRevision = typeof request.revision === "string" ? request.revision.trim() : "";
+  // The content hash is over the UNDERLYING draft (text + supplementary reference), never over the
+  // presentation shape, so a corrected plain-text re-presentation keeps the same revision. Because
+  // the readable body is mandatory, this hash covers exactly the text the owner approves.
+  const contentHash = sha256(JSON.stringify({ body, reference: reference ? reference.canonical : null }));
   const contentKey = sha256(JSON.stringify([callerRevision || null, contentHash]));
   const displayRevision = callerRevision || `sha:${contentHash.slice(0, 12)}`;
-  const fingerprint = sha256(JSON.stringify({ contentKey, format, body: body ?? null, referenceLabel: reference?.label ?? null }));
+  const fingerprint = sha256(JSON.stringify({ contentKey, format, body, referenceLabel: reference?.label ?? null }));
 
-  return {
+  const pres: DraftPresentation = {
     ok: true,
     action,
     displayRevision,
     contentKey,
     fingerprint,
-    ...(body ? { body } : {}),
+    body,
     ...(reference ? { referenceLabel: reference.label } : {}),
     ...(format === "rich" ? { downgradedRichFormat: true } : {}),
   };
+
+  // Total-rendered budget: the WHOLE message (heading, revision, reference, downgrade note, full
+  // body, instruction) must fit one readable message. Telegram cuts anything above 4000 chars, and
+  // a cut review silently hides text, so an over-budget review is refused before it is asked.
+  // Checked against the longer corrected instruction so neither presentation can overflow.
+  // bd pibot-47lc review finding 4.
+  if (renderDraftReviewText(pres, { corrected: true }).length > DRAFT_TEXT_BUDGET) {
+    return { ok: false, reason: `the review message would exceed ${DRAFT_TEXT_BUDGET} characters once the action, revision, reference and controls are included; shorten the draft, action, revision or reference so the whole review fits one readable message`, action };
+  }
+  return pres;
 }
 
 /** Stable lifecycle identity for one agent + target chat + action + draft revision. */
@@ -225,13 +275,17 @@ export function draftReviewQuestionKey(digest: string, generation: 0 | 1): strin
   return `draft-review:${digest}:g${generation}`;
 }
 
-/** Read the owner's answer structurally. Only the exact approving option authorizes. */
+/** Read the owner's answer structurally. Only the exact approving option authorizes — and only
+ *  when it arrived as a tap or a poll vote, never as a typed reply (bd pibot-47lc review finding 1).
+ *  A text answer is feedback regardless of its words, so prose like "Publish? No, do not publish"
+ *  can never become consent even if a caller re-enables option matching. */
 export function classifyDraftVerdict(answer: QuestionAnswer | null | undefined): DraftVerdict {
   if (!answer) return "noanswer";
   if (answer.spoken) return "spoken";
   if (answer.replaced) return "superseded";
   if (answer.timedOut) return "timeout";
-  if (answer.index < 0) return "feedback";
+  // Typed answers are never a verdict: they are corrective feedback, not a chosen option.
+  if (answer.via === "text" || answer.index < 0) return "feedback";
   if (answer.choice === DRAFT_APPROVE_OPTION) return "approved";
   if (answer.choice === DRAFT_UNREADABLE_OPTION) return "unreadable";
   if (answer.choice === "Request changes") return "changes";
@@ -239,8 +293,9 @@ export function classifyDraftVerdict(answer: QuestionAnswer | null | undefined):
 }
 
 /**
- * The owner-facing review message: the readable draft body (or a labelled reference)
- * followed by the verdict controls, which the transport renders as inline buttons.
+ * The owner-facing review message: the complete readable draft body followed by the verdict
+ * controls, which the transport renders as inline buttons. A supplementary url, when present, is
+ * shown as provenance above the body — the body itself is always the review copy.
  */
 export function renderDraftReviewText(pres: DraftPresentation, opts: { corrected?: boolean } = {}): string {
   const lines: string[] = [`📝 Draft review — ${pres.action}`];

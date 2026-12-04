@@ -56,14 +56,16 @@ afterEach(() => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-const pluginFor = (bus: QuestionBus) =>
+const pluginFor = (bus: QuestionBus, chat: ChatRef = CHAT, agentId = "assistant") =>
   draftReviewPlugin({
-    agentId: "assistant",
-    chat: CHAT,
+    agentId,
+    chat,
     ask: Object.assign(
-      (spec: QuestionSpec) => bus.ask("assistant", CHAT, spec),
-      { answerFor: (key: string) => bus.answerFor(key) },
+      (spec: QuestionSpec) => bus.ask(agentId, chat, spec),
+      { answerFor: (key: string) => bus.answerFor(key), wasAsked: (key: string) => bus.wasAsked(key) },
     ),
+    readOwnerAnswer: (key: string) => bus.answerFor(key),
+    wasAsked: (key: string) => bus.wasAsked(key),
   });
 
 describe("draft_review capability", () => {
@@ -85,6 +87,13 @@ describe("draft_review capability", () => {
     expect(result.details.ok).toBe(false);
     expect(textOf(result)).toContain("Draft review not started");
     expect(pushed).toHaveLength(0); // no message, no verdict, no ping
+  });
+
+  it("fails honestly when only a reference (no body) is supplied", async () => {
+    const { bus, pushed } = makeBus(file);
+    const result = await run(toolOf(pluginFor(bus)), { action: "publish", reference: { kind: "url", value: "https://example.com/x" } });
+    expect(result.details.ok).toBe(false);
+    expect(pushed).toHaveLength(0);
   });
 
   it("presents readable plain text with inline verdict buttons and approves only on the exact option", async () => {
@@ -110,6 +119,34 @@ describe("draft_review capability", () => {
     expect(textOf(result)).toContain("NOT approval");
   });
 
+  it("never approves from negative prose that a prefix match would otherwise collapse onto Publish", async () => {
+    // The exact p1 reproduction: "Publish? No, do not publish this draft." begins with the label
+    // "Publish" and, on a generic question, the prefix matcher would select index 0. The draft
+    // review must record it as feedback, never as approval, and must preserve the raw text.
+    const { bus } = makeBus(file);
+    const tool = toolOf(pluginFor(bus));
+    const pending = run(tool, { action: "publish the draft", body: "draft body" });
+    await vi.waitFor(() => expect(bus.pendingCount()).toBe(1));
+    expect(bus.answerViaText("telegram:777", "Publish? No, do not publish this draft.")).toBe(true);
+    const result = await pending;
+    expect(result.details).toMatchObject({ ok: true, verdict: "feedback" });
+    expect(textOf(result)).not.toContain("APPROVED");
+    expect(textOf(result)).toContain("Publish? No, do not publish this draft.");
+    // nothing was durably recorded as an approval for the replay path
+    expect(bus.answerFor((result.details as { questionKey: string }).questionKey)).toMatchObject({ via: "text", index: -1 });
+  });
+
+  it("does not treat a bare numeric reply as approval either", async () => {
+    const { bus } = makeBus(file);
+    const tool = toolOf(pluginFor(bus));
+    const pending = run(tool, { action: "publish", body: "draft body" });
+    await vi.waitFor(() => expect(bus.pendingCount()).toBe(1));
+    expect(bus.answerViaText("telegram:777", "1")).toBe(true);
+    const result = await pending;
+    expect(result.details).toMatchObject({ ok: true, verdict: "feedback" });
+    expect(textOf(result)).not.toContain("APPROVED");
+  });
+
   it("suspends verdicts on an unreadable answer and permits exactly one corrected re-presentation", async () => {
     const { bus, pushed, tap } = makeBus(file);
     const tool = toolOf(pluginFor(bus));
@@ -128,9 +165,28 @@ describe("draft_review capability", () => {
     const correctedResult = await corrected;
     expect(correctedResult.details).toMatchObject({ ok: true, verdict: "approved", corrected: true });
 
-    // a SECOND corrected attempt is refused — no re-ask loop
+    // a SECOND corrected attempt after it was answered replays the recorded verdict rather than
+    // re-presenting or erroring (no re-ask loop)
     const second = await run(tool, { action: "publish", body: "draft body", corrected: true });
-    expect(second.details).toMatchObject({ ok: false, reason: "not-a-repair" });
+    expect(second.details).toMatchObject({ ok: true, verdict: "approved", corrected: true });
+    expect(pushed).toHaveLength(2);
+  });
+
+  it("presents corrected content once before a verdict, then refuses a second corrected attempt", async () => {
+    const { bus, pushed, tap } = makeBus(file);
+    const tool = toolOf(pluginFor(bus));
+    const first = run(tool, { action: "publish", body: "draft body" });
+    await vi.waitFor(() => expect(pushed).toHaveLength(1));
+    tap("Can't see the draft");
+    await first;
+    // one corrected presentation that itself is left unanswered (timeout) must not be re-corrected
+    const corrected = run(tool, { action: "publish", body: "draft body", corrected: true });
+    await vi.waitFor(() => expect(pushed).toHaveLength(2));
+    bus.cancelPending("telegram:777");
+    await corrected;
+    const again = await run(tool, { action: "publish", body: "draft body", corrected: true });
+    expect(again.details).toMatchObject({ ok: false, reason: "not-a-repair" });
+    expect(pushed).toHaveLength(2);
   });
 
   it("refuses a corrected re-presentation when the revision was never reported unreadable", async () => {
@@ -197,6 +253,21 @@ describe("draft_review capability", () => {
     expect((await pending2).details).toMatchObject({ verdict: "approved" });
   });
 
+  it("replays a durable approval without re-presenting across a restart", async () => {
+    const first = makeBus(file);
+    const tool1 = toolOf(pluginFor(first.bus));
+    const pending1 = run(tool1, { action: "publish", body: "already approved" });
+    await vi.waitFor(() => expect(first.pushed).toHaveLength(1));
+    first.tap("Publish");
+    expect((await pending1).details).toMatchObject({ verdict: "approved" });
+
+    // a fresh process re-asks the SAME revision: the recorded approval replays, no new message
+    const second = makeBus(file);
+    const result = await run(toolOf(pluginFor(second.bus)), { action: "publish", body: "already approved" });
+    expect(result.details).toMatchObject({ ok: true, verdict: "approved" });
+    expect(second.pushed).toHaveLength(0);
+  });
+
   it("treats a timeout as no consent and does not automatically re-ask", async () => {
     const { store } = makeBus(file);
     // a fake ask that reports a timeout without timing out the test
@@ -215,9 +286,9 @@ describe("draft_review capability", () => {
 
   it("stays isolated across agent and chat for the same draft revision", async () => {
     const seen: string[] = [];
-    const making = (chat: ChatRef) =>
+    const making = (chat: ChatRef, agentId = "assistant") =>
       draftReviewPlugin({
-        agentId: "assistant",
+        agentId,
         chat,
         ask: async (spec) => {
           seen.push(spec.questionKey ?? "");
@@ -226,7 +297,8 @@ describe("draft_review capability", () => {
       });
     await run(toolOf(making(CHAT)), { action: "publish", body: "same" });
     await run(toolOf(making({ transport: "telegram", chatId: "888" })), { action: "publish", body: "same" });
-    expect(seen).toHaveLength(2);
-    expect(seen[0]).not.toBe(seen[1]); // different chat => different lifecycle
+    await run(toolOf(making(CHAT, "other")), { action: "publish", body: "same" });
+    expect(seen).toHaveLength(3);
+    expect(new Set(seen).size).toBe(3); // different chat or agent => different lifecycle
   });
 });

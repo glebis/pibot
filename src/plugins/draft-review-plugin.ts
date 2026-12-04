@@ -17,6 +17,8 @@ import type { ChatRef } from "../core/types.js";
 export type DraftAskFn = ((spec: QuestionSpec) => Promise<QuestionAnswer | null>) & {
   /** durable answer lookup riding on the ask hook (bd pibot-47lc) */
   answerFor?: (questionKey: string) => QuestionAnswer | undefined;
+  /** whether a logical question was ever presented (bounds the single correction) */
+  wasAsked?: (questionKey: string) => boolean;
 };
 
 export interface DraftReviewPluginDeps {
@@ -33,15 +35,22 @@ export interface DraftReviewPluginDeps {
    * re-presentation is allowed. Absent = the corrected path is refused (fail closed).
    */
   readOwnerAnswer?: (questionKey: string) => QuestionAnswer | undefined;
+  /**
+   * Whether a logical key was ever presented (any status). Bounds the single corrected
+   * re-presentation even when its verdict never arrived. Defaults to `ask.wasAsked`; absent means a
+   * presented-but-unanswered correction cannot be detected and a second attempt is refused only
+   * once an answer is recorded (fail closed on the safe side).
+   */
+  wasAsked?: (questionKey: string) => boolean;
 }
 
 const REFERENCE_SCHEMA = Type.Object({
   kind: Type.Union([Type.Literal("file"), Type.Literal("url"), Type.Literal("message")], {
-    description: "What kind of artifact the draft lives in: a local file, a URL, or an existing chat message",
+    description: 'Supplementary provenance for the draft. Only "url" is accepted; a local file path or a chat message id is not openable from the chat and is refused.',
   }),
-  value: Type.String({ description: "File path, URL, or numeric message id" }),
-  protocol: Type.Optional(Type.String({ description: 'For a message reference: the id namespace, exactly "bot_api" or "mtproto". Required — a raw message number alone does not prove the owner can see the draft' })),
-  chat: Type.Optional(Type.String({ description: "For a message reference: the chat the message id belongs to. Required" })),
+  value: Type.String({ description: "An http(s) URL the owner can open" }),
+  protocol: Type.Optional(Type.String({ description: 'For a "message" reference: the id namespace, exactly "bot_api" or "mtproto". Ignored — message references are refused; include the draft text instead' })),
+  chat: Type.Optional(Type.String({ description: 'For a "message" reference: the chat the message id belongs to. Ignored — message references are refused' })),
 });
 
 const chatKeyOf = (chat: ChatRef): string => `${chat.transport}:${chat.chatId}`;
@@ -75,16 +84,17 @@ export function draftReviewPlugin(deps: DraftReviewPluginDeps): InlineExtension 
         label: "Draft review",
         description: [
           `Ask the owner to review ONE exact draft and decide whether to proceed with an explicit action (publish, send, post).`,
-          `Always pass the readable draft text as "body" (preferred), or a reference the owner can actually open — a url, or an existing chat message referenced by protocol ("bot_api" | "mtproto") and chat id. A raw message number, an API receipt, or a local file path alone is NOT a readable review copy and is refused before any verdict is asked.`,
-          `The action ("publish to the channel") is REQUIRED. Approval is granted only when the owner taps "${DRAFT_APPROVE_OPTION}"; never treat a yes-like word, a timeout, or a free-text reply as consent.`,
-          `If the owner answers "Can't see the draft", the verdict is suspended. Do not ask for publication again for that revision: re-present the SAME revision ONCE with corrected:true and a readable body (or an openable reference), then wait for the verdict.`,
+          `Always pass the COMPLETE readable draft text as "body" — that exact text is what the owner reads and approves. A "reference" is supplementary provenance only (an http(s) url the owner can open); a local file path, a chat message id, a raw message number, or an API receipt is NOT a readable review copy and is refused before any verdict is asked.`,
+          `The drafted text must fit one readable message; shorten it rather than relying on a reference to carry the rest.`,
+          `The action ("publish to the channel") is REQUIRED. Approval is granted ONLY when the owner taps "${DRAFT_APPROVE_OPTION}"; a typed reply (even a yes-like word or a number), a timeout, or a free-text reply is feedback, never consent.`,
+          `If the owner answers "Can't see the draft", the verdict is suspended. Do not ask for publication again for that revision: re-present the SAME revision ONCE with corrected:true and a readable body, then wait for the verdict.`,
           `A changed draft (different body or reference) is a NEW revision and needs its own approval; never reuse an earlier approval for it.`,
         ].join(" "),
         parameters: Type.Object({
           action: Type.String({ description: 'The concrete action being approved, e.g. "publish this post to the X channel"' }),
-          body: Type.Optional(Type.String({ description: "The readable draft text the owner reviews. Preferred review copy." })),
+          body: Type.String({ description: "The COMPLETE readable draft text the owner reviews and approves. Required — a reference cannot stand in for it." }),
           reference: Type.Optional(REFERENCE_SCHEMA),
-          revision: Type.Optional(Type.String({ description: "Optional caller-stable revision id. The content hash is still folded in, so changed text never inherits an old approval." })),
+          revision: Type.Optional(Type.String({ description: "Optional caller-stable revision id (max 80 chars). The content hash is still folded in, so changed text never inherits an old approval." })),
           format: Type.Optional(Type.Union([Type.Literal("plain"), Type.Literal("rich")], { description: 'Requested presentation. "rich" is downgraded to the readable plain-text + inline-button surface; richer media is never sent automatically for review.' })),
           corrected: Type.Optional(Type.Boolean({ description: "Set true ONLY for the single bounded corrected re-presentation after the owner reports the draft is unreadable. It is refused if the draft was not reported unreadable, and a second corrected attempt is refused." })),
         }),
@@ -101,7 +111,7 @@ export function draftReviewPlugin(deps: DraftReviewPluginDeps): InlineExtension 
           if (!pres.ok) {
             // Fail honestly, before any verdict question: the owner cannot review nothing.
             return {
-              content: [{ type: "text" as const, text: `Draft review not started: ${pres.reason}. Do not ask for approval until a readable draft (body or an openable reference) is available.` }],
+              content: [{ type: "text" as const, text: `Draft review not started: ${pres.reason}. Do not ask for approval until you can show the complete readable draft text.` }],
               details: { ok: false as const, reason: pres.reason },
             };
           }
@@ -111,17 +121,30 @@ export function draftReviewPlugin(deps: DraftReviewPluginDeps): InlineExtension 
           const questionKey = draftReviewQuestionKey(digest, generation);
 
           // Generation 1 is only valid as a repair of a generation-0 review the owner already
-          // reported as unreadable, and only ONCE. Without that recorded answer, or if the one
-          // corrected presentation already happened, it is refused — no skip, no correction loop.
+          // reported as unreadable, and only ONCE. If generation 1 was ALREADY presented (answered,
+          // or left unanswered), a second corrected request is refused — no skip, no correction
+          // loop. A resumed identical request for an ALREADY-ANSWERED generation 1 replays the
+          // recorded verdict instead of erroring (bd pibot-47lc review finding 5).
           const readOwnerAnswer = deps.readOwnerAnswer ?? deps.ask.answerFor;
+          const wasAsked = deps.wasAsked ?? deps.ask.wasAsked;
+          let replayed: QuestionAnswer | undefined;
           if (corrected) {
-            const prior = readOwnerAnswer?.(draftReviewQuestionKey(digest, 0));
-            const alreadyCorrected = readOwnerAnswer?.(draftReviewQuestionKey(digest, 1));
-            if (!prior || classifyDraftVerdict(prior) !== "unreadable" || alreadyCorrected !== undefined) {
-              return {
-                content: [{ type: "text" as const, text: "Corrected re-presentation refused: this revision was not reported unreadable, or it is being corrected more than once. Present the draft once and wait for the verdict." }],
-                details: { ok: false as const, reason: "not-a-repair" },
-              };
+            replayed = readOwnerAnswer?.(questionKey);
+            if (replayed === undefined) {
+              // Never presented a corrected review for this revision yet: require the unreadable report.
+              if (wasAsked?.(questionKey)) {
+                return {
+                  content: [{ type: "text" as const, text: "Corrected re-presentation refused: a corrected review of this revision was already presented. Present the draft once and wait for the verdict." }],
+                  details: { ok: false as const, reason: "not-a-repair" },
+                };
+              }
+              const prior = readOwnerAnswer?.(draftReviewQuestionKey(digest, 0));
+              if (!prior || classifyDraftVerdict(prior) !== "unreadable") {
+                return {
+                  content: [{ type: "text" as const, text: "Corrected re-presentation refused: this revision was not reported unreadable. Present the draft once and wait for the verdict." }],
+                  details: { ok: false as const, reason: "not-a-repair" },
+                };
+              }
             }
           }
 
@@ -132,15 +155,21 @@ export function draftReviewPlugin(deps: DraftReviewPluginDeps): InlineExtension 
             approveOption: DRAFT_APPROVE_OPTION,
             questionKey,
             poll: false,
+            // A typed reply must never collapse into an option: "Publish? No, do not publish" or a
+            // bare "1" is corrective feedback, not a verdict. Approval requires the explicit button
+            // tap (or a poll vote) the contract allows. bd pibot-47lc review finding 1.
+            textOptionMatch: false,
             // one readable review per message; do not wait forever on a draft review
             timeoutMs: 30 * 60_000,
           };
-          let answer: QuestionAnswer | null = null;
+          let answer: QuestionAnswer | null = replayed ?? null;
           let err: string | null = null;
-          try {
-            answer = await deps.ask(spec);
-          } catch (e) {
-            err = String(e);
+          if (!replayed) {
+            try {
+              answer = await deps.ask(spec);
+            } catch (e) {
+              err = String(e);
+            }
           }
           if (err !== null) {
             return { content: [{ type: "text" as const, text: `ERROR asking for the draft review: ${err}` }], details: { ok: false as const, reason: "ask-failed" } };

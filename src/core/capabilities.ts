@@ -57,6 +57,10 @@ export interface CapabilityAgent { id: string; dir: string; manifest: AgentManif
 export interface OwnerAsk {
   (spec: QuestionSpec): Promise<QuestionAnswer | null>;
   answerFor?: (questionKey: string) => QuestionAnswer | undefined;
+  /** Whether a logical question was ever presented (has a durable record, any status). Used by the
+   *  draft-review route to refuse a SECOND corrected re-presentation even when the first was left
+   *  unanswered (bd pibot-47lc review finding 5). */
+  wasAsked?: (questionKey: string) => boolean;
 }
 
 export interface CapabilityContext {
@@ -305,8 +309,8 @@ export const CAPABILITY_REGISTRY: readonly CapabilityDefinition[] = [
     id: "draft-review", defaultEnabled: false, tools: ["draft_review"],
     prompt: [
       "draft_review asks the owner to approve ONE exact draft before an explicit action (publish, send, post).",
-      "Always pass the readable draft text as `body`, or a reference the owner can open (a url, or an existing chat message referenced by protocol bot_api/mtproto and chat id). Never ask for approval when the owner has no readable draft: a raw message number, an API receipt, or a local file path alone is not a review copy.",
-      "Approval counts ONLY when the owner taps the exact approving option; a yes-like word, a timeout, or a free-text reply is feedback, not consent.",
+      "Always pass the COMPLETE draft text as `body` — that exact text is what the owner reads and approves. A reference is supplementary provenance only (an http(s) URL the owner can open); a local file path, a chat message id, a raw message number, or an API receipt is NOT a readable review copy and is refused before any verdict is asked. The text must fit one readable message — shorten it rather than hiding the rest behind a reference.",
+      "Approval counts ONLY when the owner taps the exact approving option; a typed reply (even a yes-like word or a number), a timeout, or a free-text reply is feedback, not consent.",
       "If the owner says they cannot see the draft, do not ask for publication again: re-present the SAME revision once with corrected:true and a readable body, then wait. A changed draft is a new revision and needs a fresh review.",
     ].join(" "),
     available: (ctx) => Boolean(ctx.ask),
@@ -316,6 +320,7 @@ export const CAPABILITY_REGISTRY: readonly CapabilityDefinition[] = [
       ...(ctx.deliveryChat ? { deliveryChat: ctx.deliveryChat } : {}),
       ask: ctx.ask!,
       ...(ctx.answerFor ?? ctx.ask?.answerFor ? { readOwnerAnswer: ctx.answerFor ?? ctx.ask!.answerFor } : {}),
+      ...(ctx.ask?.wasAsked ? { wasAsked: ctx.ask.wasAsked } : {}),
     }),
   },
   {

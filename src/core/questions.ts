@@ -27,6 +27,31 @@ export interface QuestionSpec {
    * owner again after a restart.
    */
   questionKey?: string;
+  /**
+   * When false, a typed reply NEVER selects an option: no numeric mapping and no
+   * name/prefix matching. The raw text is recorded as a free-text answer instead.
+   * Approval questions that must only be answered by an explicit tap or poll vote
+   * set this, so prose like "Publish? No, do not publish" cannot collapse into the
+   * approving option and be replayed as authorization (bd pibot-47lc). Default
+   * (true) keeps the ordinary clarifying-question conveniences.
+   */
+  textOptionMatch?: boolean;
+}
+
+/**
+ * The immutable contract of one logical question: its exact text, options, kind and approving-option
+ * semantics. Two asks that share a questionKey but differ here are DIFFERENT questions and must never
+ * join or replay each other (a changed approval option, or a same raw key reused by another scope,
+ * must fail closed rather than leak an answer). bd pibot-47lc review finding 6.
+ */
+export function sameQuestionContract(a: QuestionSpec, b: QuestionSpec): boolean {
+  if (a.text !== b.text) return false;
+  if (a.options.length !== b.options.length) return false;
+  for (let i = 0; i < a.options.length; i++) if (a.options[i] !== b.options[i]) return false;
+  if ((a.kind ?? "question") !== (b.kind ?? "question")) return false;
+  if ((a.approveOption ?? null) !== (b.approveOption ?? null)) return false;
+  if ((a.textOptionMatch !== false) !== (b.textOptionMatch !== false)) return false;
+  return true;
 }
 
 export interface QuestionAnswer {
@@ -135,9 +160,53 @@ export class QuestionBus {
     return rec?.answer ? { ...rec.answer } : undefined;
   }
 
+  /**
+   * Durable answer for a caller-supplied key WITHIN a namespace prefix, e.g. a background task that
+   * re-wrapped the caller's key as `<task-prefix>:caller:<key>:<contractHash>` (bd pibot-47lc review
+   * finding 5). A plugin can only reconstruct its own raw key, so the scoped lookup must translate
+   * through the SAME namespace the ask used — never fall back to the raw global key, which would
+   * read a different scope. Ambiguous matches fail closed.
+   */
+  answerForWithin(prefix: string, callerKey: string): QuestionAnswer | undefined {
+    const needle = `${prefix}:caller:${callerKey}:`;
+    const matches = (this.deps.store?.all() ?? []).filter((rec) => rec.questionKey?.startsWith(needle) && rec.answer);
+    if (matches.length !== 1) return undefined;
+    return { ...matches[0].answer! };
+  }
+
+  /**
+   * The durable record for one logical question, but only when it belongs to THIS scope
+   * (agent + canonical chat) and carries the SAME contract (text/options/kind/approving option).
+   * A caller-key collision from another scope or a changed approval option is NOT this question
+   * and returns undefined so the caller asks fresh instead of replaying another answer
+   * (bd pibot-47lc review finding 6).
+   */
+  private findScopedPrior(questionKey: string, agentId: string, chatKey: string, spec: QuestionSpec) {
+    for (const rec of this.deps.store?.all() ?? []) {
+      if (rec.questionKey !== questionKey) continue;
+      if (rec.snapshot.agentId !== agentId) continue;
+      if (rec.snapshot.canonicalChatId !== chatKey) continue;
+      if (!sameQuestionContract(rec.spec, spec)) continue;
+      return rec;
+    }
+    return undefined;
+  }
+
   /** Canonical question id for a logical key, so a decision can cite the owner's actual answer. */
   qidFor(questionKey: string): string | undefined {
     return this.deps.store?.findByKey(questionKey)?.snapshot.qid;
+  }
+
+  /** Whether a logical key was ever presented (durable record of any status), used to bound a
+   *  single corrected re-presentation even when its answer never arrived (bd pibot-47lc). */
+  wasAsked(questionKey: string): boolean {
+    return this.deps.store?.findByKey(questionKey) !== undefined;
+  }
+
+  /** Scoped `wasAsked`: a caller key presented WITHIN a namespace prefix (see answerForWithin). */
+  wasAskedWithin(prefix: string, callerKey: string): boolean {
+    const needle = `${prefix}:caller:${callerKey}:`;
+    return (this.deps.store?.all() ?? []).some((rec) => rec.questionKey?.startsWith(needle));
   }
 
   /** Questions whose owner answered while this process was down. */
@@ -158,10 +227,18 @@ export class QuestionBus {
     // restart the asking turn resumes here, not at the owner's chat (bd pibot-jciq).
     const key = spec.questionKey?.trim();
     if (key) {
-      const prior = this.deps.store?.findByKey(key);
+      // A prior attempt of the same logical question already has an answer: after a restart the
+      // asking turn resumes here, not at the owner's chat (bd pibot-jciq). The match must be in THIS
+      // scope (agent + canonical chat) and share the SAME contract — a raw-key collision from
+      // another scope or a changed approval option asks fresh instead of replaying (bd pibot-47lc
+      // review finding 6).
+      const prior = this.deps.store ? this.findScopedPrior(key, agentId, chatKey, spec) : undefined;
       if (prior?.answer) return { ...prior.answer };
-      // Prefer the journal record; without a store (in-memory bus), match the key on the live entry.
-      const live = prior ? this.pending.get(prior.snapshot.qid) : [...this.pending.values()].find((p) => p.questionKey === key);
+      // Without a store (in-memory bus) match the key on a live entry in THIS scope with the SAME
+      // contract; with a store, resolve the journal record to its live pending entry.
+      const live = prior
+        ? this.pending.get(prior.snapshot.qid)
+        : [...this.pending.values()].find((p) => p.questionKey === key && p.agentId === agentId && p.chatKey === chatKey && sameQuestionContract(p.spec, spec));
       // The message is already on the owner's screen and its window is still open:
       // JOIN it rather than asking a second time. Joining is what makes a repeated unchanged
       // review (or a resumed task) inherit the SAME pending lifecycle instead of a second ping
@@ -282,19 +359,24 @@ export class QuestionBus {
   answerViaText(chatKey: string, text: string, source: "text" | "voice" = "text"): boolean {
     const entry = [...this.pending.values()].find((p) => p.chatKey === chatKey);
     if (!entry) return false;
-    const numeric = text.trim().match(/^(\d+)$/);
-    if (numeric) {
-      const idx = parseInt(numeric[1], 10) - 1;
-      if (idx >= 0 && idx < entry.spec.options.length) {
-        this.finish(entry.qid, { choice: entry.spec.options[idx], index: idx, via: "text" });
+    // A question that forbids option matching (approval questions) records the raw text as a
+    // free-text answer — no numeric index, no name/prefix match. Prose such as "Publish? No, do
+    // not publish" can therefore never collapse into the approving option (bd pibot-47lc).
+    if (entry.spec.textOptionMatch !== false) {
+      const numeric = text.trim().match(/^(\d+)$/);
+      if (numeric) {
+        const idx = parseInt(numeric[1], 10) - 1;
+        if (idx >= 0 && idx < entry.spec.options.length) {
+          this.finish(entry.qid, { choice: entry.spec.options[idx], index: idx, via: "text" });
+          return true;
+        }
+      }
+      const lower = text.trim().toLowerCase();
+      const matchIdx = entry.spec.options.findIndex((o) => o.toLowerCase() === lower || lower.startsWith(o.toLowerCase()));
+      if (matchIdx >= 0) {
+        this.finish(entry.qid, { choice: entry.spec.options[matchIdx], index: matchIdx, via: "text", source });
         return true;
       }
-    }
-    const lower = text.trim().toLowerCase();
-    const matchIdx = entry.spec.options.findIndex((o) => o.toLowerCase() === lower || lower.startsWith(o.toLowerCase()));
-    if (matchIdx >= 0) {
-      this.finish(entry.qid, { choice: entry.spec.options[matchIdx], index: matchIdx, via: "text" });
-      return true;
     }
     // free-text answer
     this.finish(entry.qid, { choice: text.trim(), index: -1, via: "text", source });
