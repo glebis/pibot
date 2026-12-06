@@ -13,13 +13,15 @@ pibot-47lc nor the broad pibot-cida was reopened; no duplicate tasks were create
 
 ### What the evidence shows
 
-On 5 Dec 2026 the owner asked only "…— вердикт?" (message 585656) and later "publish post107?"
-(585664). Read-only canonical metadata recorded both as `q_xh44vo` / `q_xz7bd1`
-`kind:question` (the latter `kind:approval`), **`questionKey:null` and `textOptionMatch:null`** —
-i.e. they went through the generic `ask_user` route, not the closed-47lc `draft_review` tool, even
-though the `draft-review` capability was enabled. That proves a **natural-route adoption /
-tool-selection** gap. It does **not** prove the 47lc implementation or its canaries failed, and it
-does **not** prove publication happened or was withheld.
+On 5 Dec 2026 the bot put two questions to the owner in chat — only "…— вердикт?"
+(message 585656) and later "publish post107?" (585664). (Attribution correction: these are
+bot-to-owner questions, not owner requests.) Read-only canonical metadata recorded both as
+`q_xh44vo` / `q_xz7bd1` `kind:question` (the latter `kind:approval`), **`questionKey:null` and
+`textOptionMatch:null`** — i.e. they went through the generic `ask_user` route, not the
+closed-47lc `draft_review` tool, even though the `draft-review` capability was enabled. That
+proves a **natural-route adoption / tool-selection** gap. It does **not** prove the 47lc
+implementation or its canaries failed, and it does **not** prove publication happened or was
+withheld.
 
 ### Why no host-side classification fix is appropriate
 
@@ -152,3 +154,45 @@ $ git diff --check           # exit 0 (no whitespace errors)
 Isolated dependencies were installed from the existing `package-lock.json`
 (`npm ci --include=dev`); no package or lockfile change. The shared source-checkout `node_modules`
 was not touched or symlinked.
+
+## Follow-up round (pibot-93y3 review) — three scheduler audit findings
+
+The original work above was reviewed and merged/activated separately. This round fixes three
+audit findings in the scheduler path with executable reproductions. No merge, restart, push,
+deploy, live send, publication, media resend, or private runtime/config change was performed.
+
+- **Finding 1 (P1) — pre-lock scope corrupts concurrent turns.** `deliverFire` called
+  `registry.begin` BEFORE `promptAgent` acquired the canonical serialized lane, so a queued
+  watcher or an ordinary owner prompt could see/overwrite another occurrence's scope. Fix: the
+  scope now opens INSIDE `promptScheduledTurn`, which runs under `canonicalTurns.run`; a new
+  `beginAttempt` boundary isolates each cascade attempt so a failed attempt's declaration cannot
+  mute the retry; `end` still runs in `finally` on throw/abort. Regressions in
+  `bot.test.ts` ("finding 1a/1b/1c") — red on the pre-fix code (ordinary reply muted; A sees B;
+  stale `unchanged` mutes the retry) and green after.
+- **Finding 2 (P1) — textless actionable declaration dropped the failure.** `deliverFire`
+  treated ANY declaration as a receipt skip, discarding `scheduledDeliveryDecision.skipReceipt`.
+  Fix: the host records THIS attempt's terminal observation (readable text with media markers
+  stripped, plus media presence) and `scheduledTurnNeedsReceipt` decides from that observation —
+  never older session history. A declared actionable outcome with neither readable text nor a
+  note (including a media-marker-only message) still reports the occurrence; a media-only
+  UNDECLARED turn is not falsely flagged. Regressions for failed/blocked/changed/decision with no
+  note/text, empty/malformed declarations, and a stale prior reply; red on the pre-fix code (the
+  failure/note cases and the stale-history case), the malformed guard holds on both.
+- **Finding 3 (P1) — delegated session wrote the parent's outcome.** `agent-manager.ts`
+  registered the plugin with `${chat.transport}:${chat.chatId}` instead of the `chatKey` supplied
+  to `getOrCreateSession`, so a delegated/pair session sharing a real transport+chat could declare
+  into the canonical session's scope. Fix: register with `chatKey`, and bind `onSessionEvent` to
+  the session's own `ck` too. New `agent-manager-scheduled.test.ts` drives the genuine
+  `getOrCreateSession` build + the registered tool; red on the pre-fix registration.
+
+Verification for this round (exact results in the handoff report):
+
+```
+$ npm run typecheck          # exit 0 (tsc --noEmit)
+$ npx vitest run src/core/bot.test.ts src/core/scheduled-outcome.test.ts src/core/agent-manager-scheduled.test.ts  # 3 files, 287 tests passed
+$ npx vitest run             # 177 files, 3853 tests passed
+$ git diff --check           # exit 0 (no whitespace errors)
+```
+
+Activation: NOT performed. Live verification: NOT performed (requires a separately authorised
+natural occurrence/canary). These tests do not prove natural draft-review adoption.

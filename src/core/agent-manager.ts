@@ -376,11 +376,14 @@ export class AgentManager {
           sessionSearchPlugin({ sessionsDir: sessionsDir }),
           // Host-level, not a capability (bd pibot-lv77): a scheduled work-item turn
           // declares its outcome as structured data so a successful no-op can stay internal.
-          // Keyed by agent+chat so a cached session still carries it after a schedule fires.
+          // Keyed by the session's ACTUAL cache identity (`chatKey`), NOT a re-derived
+          // transport:chatId: a delegated/pair session can share a real transport+chat with the
+          // canonical session while having a distinct cache key, and it must never be able to
+          // declare into the parent's scheduled scope (pibot-93y3 finding 3).
           scheduledOutcomePlugin({
             registry: this.scheduledOutcomes,
             agentId,
-            chatKey: `${chat.transport}:${chat.chatId}`,
+            chatKey,
           }),
         ],
       });

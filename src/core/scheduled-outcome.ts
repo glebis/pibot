@@ -31,20 +31,66 @@ export const SCHEDULED_OUTCOME_TOOL = "scheduled_outcome";
 const turnKey = (agentId: string, chatKey: string): string => `${agentId}::${chatKey}`;
 
 /**
+ * One declaration, tagged with the model attempt that produced it. A cascade retry is a
+ * NEW attempt: a failed attempt's "unchanged" must never mute the retry that actually
+ * succeeded, nor hide an actionable failure (pibot-93y3 finding 2).
+ */
+interface AttemptDeclaration extends ScheduledOutcomeDeclaration {
+  attempt: number;
+}
+
+/** What the host observed for the terminal assistant message of one attempt. */
+export interface ScheduledTurnObservation {
+  declaration?: ScheduledOutcomeDeclaration;
+  /** the delivery decision the host applied to THIS attempt's terminal message */
+  decision?: ScheduledDeliveryDecision;
+  /** the terminal message carried readable, owner-facing text (media markers stripped) */
+  hasReadableText: boolean;
+  /** the terminal message attached at least one media marker */
+  hasMedia: boolean;
+}
+
+interface ActiveScheduledTurn {
+  token: number;
+  jobId: string;
+  kind: string;
+  /** monotonic model-attempt counter; a declaration belongs to exactly one attempt */
+  attempt: number;
+  declaration?: AttemptDeclaration;
+  /** terminal observation for the CURRENT attempt (reset by beginAttempt) */
+  terminal?: Omit<ScheduledTurnObservation, "declaration">;
+}
+
+/**
  * Live, per-process bookkeeping for the ONE scheduled work-item turn that may be running
- * for an agent+chat. The `scheduled_outcome` tool reads/writes here; the host sets the
- * scope before prompting and clears it afterwards. Sessions are cached and long-lived, so
- * the scope is keyed by agent+chat rather than bound into a plugin instance.
+ * for an agent+chat. The `scheduled_outcome` tool reads/writes here; the host opens the
+ * scope INSIDE the canonical serialized turn (never before it) and clears it afterwards, so
+ * an ordinary owner turn or a second queued watcher can never see or overwrite it
+ * (pibot-93y3 finding 1). Sessions are cached and long-lived, so the scope is keyed by
+ * agent+chat rather than bound into a plugin instance.
  */
 export class ScheduledOutcomeRegistry {
-  private active = new Map<string, ScheduledTurnContext & { token: number }>();
+  private active = new Map<string, ActiveScheduledTurn>();
   private nextToken = 0;
 
-  /** Mark the start of one scheduled work-item turn; returns its token. */
+  /** Mark the start of one scheduled work-item occurrence; returns its token. */
   begin(agentId: string, chatKey: string, job: { id: string; kind: string }): number {
     const token = ++this.nextToken;
-    this.active.set(turnKey(agentId, chatKey), { jobId: job.id, kind: job.kind, token });
+    this.active.set(turnKey(agentId, chatKey), { jobId: job.id, kind: job.kind, token, attempt: 0 });
     return token;
+  }
+
+  /**
+   * Mark the start of a fresh model attempt inside the live occurrence. Clears the previous
+   * attempt's declaration and terminal observation so a failed attempt cannot leak into the
+   * retry. A no-op when no scheduled turn is running for this agent+chat.
+   */
+  beginAttempt(agentId: string, chatKey: string): void {
+    const ctx = this.active.get(turnKey(agentId, chatKey));
+    if (!ctx) return;
+    ctx.attempt += 1;
+    ctx.declaration = undefined;
+    ctx.terminal = undefined;
   }
 
   /** Clear the turn if it is still the one this token started (a stale end cannot erase a newer turn). */
@@ -53,22 +99,49 @@ export class ScheduledOutcomeRegistry {
     if (this.active.get(key)?.token === token) this.active.delete(key);
   }
 
-  /** The live scheduled-turn context for an agent+chat, if one is running. */
+  /** The live scheduled-turn context for an agent+chat (current attempt only), if one is running. */
   activeFor(agentId: string, chatKey: string): ScheduledTurnContext | undefined {
     const ctx = this.active.get(turnKey(agentId, chatKey));
     if (!ctx) return undefined;
-    return { jobId: ctx.jobId, kind: ctx.kind, ...(ctx.declaration ? { declaration: ctx.declaration } : {}) };
+    const declaration = this.currentDeclaration(ctx);
+    return { jobId: ctx.jobId, kind: ctx.kind, ...(declaration ? { declaration } : {}) };
   }
 
   /**
-   * Record one structured outcome for the live turn. Refused outside a scheduled turn so an
-   * ordinary chat can never accidentally satisfy a watcher's quiet contract.
+   * Record one structured outcome for the live turn's current attempt. Refused outside a
+   * scheduled turn so an ordinary chat can never accidentally satisfy a watcher's quiet
+   * contract.
    */
   declare(agentId: string, chatKey: string, declaration: ScheduledOutcomeDeclaration): { ok: true } | { ok: false; reason: string } {
     const ctx = this.active.get(turnKey(agentId, chatKey));
     if (!ctx) return { ok: false, reason: "no scheduled work-item turn is running for this chat" };
-    ctx.declaration = declaration;
+    ctx.declaration = { ...declaration, attempt: ctx.attempt };
     return { ok: true };
+  }
+
+  /** Record what the host did with THIS attempt's terminal assistant message. */
+  noteTerminal(agentId: string, chatKey: string, observation: Omit<ScheduledTurnObservation, "declaration">): void {
+    const ctx = this.active.get(turnKey(agentId, chatKey));
+    if (!ctx) return;
+    ctx.terminal = observation;
+  }
+
+  /**
+   * The current attempt's terminal observation, including its bound declaration — read by
+   * the host AFTER the turn but BEFORE `end` to decide the missed-run receipt. Undefined when
+   * the turn produced no terminal observation (e.g. no assistant message at all).
+   */
+  snapshot(agentId: string, chatKey: string): ScheduledTurnObservation | undefined {
+    const ctx = this.active.get(turnKey(agentId, chatKey));
+    if (!ctx?.terminal) return undefined;
+    const declaration = this.currentDeclaration(ctx);
+    return { ...ctx.terminal, ...(declaration ? { declaration } : {}) };
+  }
+
+  private currentDeclaration(ctx: ActiveScheduledTurn): ScheduledOutcomeDeclaration | undefined {
+    if (!ctx.declaration || ctx.declaration.attempt !== ctx.attempt) return undefined;
+    const { outcome, note } = ctx.declaration;
+    return { outcome, ...(note ? { note } : {}) };
   }
 }
 
@@ -134,6 +207,10 @@ export function parseScheduledOutcome(params: { outcome?: unknown; note?: unknow
  * the declaration's note is surfaced instead. With no declaration at all the pre-existing
  * behaviour is preserved, so this is a strictly opt-in quiet contract rather than a blanket
  * status filter.
+ *
+ * `hasText` is READABLE text only (media markers are stripped before this is called): a
+ * media-marker-only message is not a usable fallback, so a declared change that attached
+ * media but no text still needs its note (or the wedge receipt) — pibot-93y3 finding 2.
  */
 export function scheduledDeliveryDecision(input: {
   declaration?: ScheduledOutcomeDeclaration;
@@ -157,4 +234,23 @@ export function scheduledDeliveryDecision(input: {
   // Declared something actionable but supplied neither text nor a note: keep the existing
   // missed-output receipt so a wedged run is still reported instead of silently swallowed.
   return { suppressFinal: false, skipReceipt: false, reason: `${reason} without any usable message` };
+}
+
+/**
+ * Whether a finished scheduled turn needs the "produced no model output" wedge receipt.
+ * Reads the terminal observation for THIS turn only — never older session history — so an
+ * ordinary earlier reply can never hide a missing current result (pibot-93y3 finding 2).
+ *
+ * A declared actionable outcome that surfaced neither readable text nor a note is flagged
+ * even when a lone media marker was present: an attachment alone does not say what changed
+ * or failed, so it is not a usable fallback. An UNDECLARED media-only turn keeps its old
+ * behaviour — the attachment already reached the owner, so no wedge is invented.
+ */
+export function scheduledTurnNeedsReceipt(observation: ScheduledTurnObservation | undefined): boolean {
+  if (!observation) return true; // nothing ran / no terminal message observed
+  const { decision, declaration, hasReadableText, hasMedia } = observation;
+  if (decision?.suppressFinal) return false; // declared successful no-op
+  if (decision?.skipReceipt) return false; // declared and delivered (readable text or note)
+  if (declaration) return true; // declared actionable but no usable payload surfaced it
+  return !(hasReadableText || hasMedia); // undeclared: any actual output is not a wedge
 }

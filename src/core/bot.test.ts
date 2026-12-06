@@ -1143,9 +1143,12 @@ describe("PiBot fire delivery", () => {
     const t = makeBot();
     await t.transport.say("remember this chat");
     t.promptSpy.mockClear();
-    const agents = t.agents as unknown as { getOrCreateSession: (...a: unknown[]) => Promise<unknown> };
-    const session = (await agents.getOrCreateSession()) as { agent: { state: { messages: unknown[] } } };
-    session.agent.state.messages = [{ role: "assistant", content: [{ type: "text", text: "Ran the digest — 3 links saved to vault." }] }];
+    const messages = [{ role: "assistant", content: [{ type: "text", text: "Ran the digest — 3 links saved to vault." }], stopReason: "stop" }];
+    // The real SDK emits agent_end for the turn; the receipt judges THIS occurrence's terminal
+    // output, never older session history (pibot-93y3 finding 2).
+    t.promptSpy.mockImplementation(async () => {
+      t.emitSessionEvent({ type: "agent_end", messages });
+    });
     await t.bot.deliverFire(
       {
         id: "sc24", agentId: "assistant", chat: { transport: "mock", chatId: "42" },
@@ -1154,6 +1157,7 @@ describe("PiBot fire delivery", () => {
       },
       false
     );
+    expect(t.transport.lastText()).toBe("Ran the digest — 3 links saved to vault.");
     expect(t.transport.lastText()).not.toContain("produced no model output");
   });
 
@@ -1337,6 +1341,227 @@ describe("PiBot fire delivery", () => {
         await t.bot.deliverFire({ ...WORK_JOB, id: "sc_notify", kind: "task", wake: "notify" }, false);
         expect(t.promptSpy.mock.calls[0][0] as string).not.toContain("scheduled_outcome");
         expect(t.promptSpy.mock.calls[0][0] as string).toContain("Compose a short, natural message");
+      } finally {
+        fs.rmSync(t.dir, { recursive: true, force: true });
+      }
+    });
+
+    // ── pibot-93y3 finding 1: scope must open inside the serialized lane ─────────────
+    it("does not let a queued watcher mute a concurrent ordinary owner turn (finding 1a)", async () => {
+      const t = makeBot();
+      try {
+        await t.transport.say("remember this chat");
+        t.transport.pushed.length = 0;
+        const registry = (t.agents as unknown as { scheduledOutcomes: ScheduledOutcomeRegistry }).scheduledOutcomes;
+        const tools = outcomeTools(t);
+        let releaseOwner!: () => void;
+        const ownerHeld = new Promise<void>((resolve) => { releaseOwner = resolve; });
+        let releaseWatcher!: () => void;
+        const watcherHeld = new Promise<void>((resolve) => { releaseWatcher = resolve; });
+        let promptN = 0;
+        t.promptSpy.mockImplementation(async () => {
+          promptN += 1;
+          if (promptN === 1) {
+            // Ordinary owner turn: an attempted scheduled_outcome must be REFUSED (no live scope).
+            const r = await tools.get("scheduled_outcome")!.execute("t", { outcome: "unchanged" }, undefined, undefined, {} as never);
+            expect((r.details as { ok?: boolean }).ok).toBe(false);
+            await ownerHeld;
+            t.emitSessionEvent({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "owner reply" }], stopReason: "stop" }] });
+            return;
+          }
+          // Queued watcher turn: its scope is open only now (after the lane was acquired).
+          await tools.get("scheduled_outcome")!.execute("t", { outcome: "changed", note: "new post" }, undefined, undefined, {} as never);
+          await watcherHeld;
+          t.emitSessionEvent({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "watcher found a post" }], stopReason: "stop" }] });
+        });
+        const ownerTurn = t.bot.promptAgent(t.transport, "42", "assistant", "ordinary question");
+        const fire = t.bot.deliverFire(WORK_JOB, false);
+        // Let the watcher reach the serialized queue while the owner turn is still mid-flight.
+        await new Promise((r) => setTimeout(r, 20));
+        expect(registry.activeFor("assistant", "mock:42")).toBeUndefined();
+        releaseOwner();
+        await ownerTurn;
+        // The ordinary reply is delivered (never muted by the queued schedule's scope).
+        expect(t.transport.pushed.map((p) => p.opts.text)).toContain("owner reply");
+        releaseWatcher();
+        await fire;
+        // The watcher's own changed result surfaces exactly once, too.
+        expect(t.transport.pushed.map((p) => p.opts.text)).toContain("watcher found a post");
+      } finally {
+        fs.rmSync(t.dir, { recursive: true, force: true });
+      }
+    });
+
+    it("keeps two queued watchers' job identity and results separate (finding 1b)", async () => {
+      const t = makeBot();
+      try {
+        await t.transport.say("remember this chat");
+        t.transport.pushed.length = 0;
+        const registry = (t.agents as unknown as { scheduledOutcomes: ScheduledOutcomeRegistry }).scheduledOutcomes;
+        const tools = outcomeTools(t);
+        let aStarted!: () => void;
+        const aRunning = new Promise<void>((resolve) => { aStarted = resolve; });
+        let releaseA!: () => void;
+        const aHeld = new Promise<void>((resolve) => { releaseA = resolve; });
+        // What each watcher's own turn observed as its active job identity.
+        let activeDuringA: { jobId?: string; kind?: string } | undefined;
+        let activeDuringB: { jobId?: string; kind?: string } | undefined;
+        let promptN = 0;
+        t.promptSpy.mockImplementation(async () => {
+          promptN += 1;
+          if (promptN === 1) {
+            aStarted();
+            await aHeld;
+            // Read the live scope AFTER B has been queued (B.begin happened while A held the lane).
+            const active = registry.activeFor("assistant", "mock:42");
+            activeDuringA = { jobId: active?.jobId, kind: active?.kind };
+            // A's own declaration lands in A's own scope (job sc_A), not B's.
+            await tools.get("scheduled_outcome")!.execute("t", { outcome: "changed", note: "A result" }, undefined, undefined, {} as never);
+            t.emitSessionEvent({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "A new post" }], stopReason: "stop" }] });
+            return;
+          }
+          const active = registry.activeFor("assistant", "mock:42");
+          activeDuringB = { jobId: active?.jobId, kind: active?.kind };
+          await tools.get("scheduled_outcome")!.execute("t", { outcome: "changed", note: "B result" }, undefined, undefined, {} as never);
+          t.emitSessionEvent({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "B new post" }], stopReason: "stop" }] });
+        });
+        const fireA = t.bot.deliverFire({ ...WORK_JOB, id: "sc_A" }, false);
+        await aRunning;
+        const fireB = t.bot.deliverFire({ ...WORK_JOB, id: "sc_B" }, false);
+        // Let B's deliverFire call begin (which the old code ran before the lane) overwrite nothing.
+        await new Promise((r) => setTimeout(r, 20));
+        // While A still holds the lane, the live scope must still be A's own job — B's queued
+        // fire must not have clobbered it (the reported defect).
+        expect(registry.activeFor("assistant", "mock:42")?.jobId).toBe("sc_A");
+        releaseA();
+        await Promise.all([fireA, fireB]);
+        // Each turn saw its OWN job identity while running.
+        expect(activeDuringA).toEqual({ jobId: "sc_A", kind: "task" });
+        expect(activeDuringB).toEqual({ jobId: "sc_B", kind: "task" });
+        // Both results are delivered (neither watcher muted the other).
+        const texts = t.transport.pushed.map((p) => p.opts.text);
+        expect(texts).toContain("A new post");
+        expect(texts).toContain("B new post");
+      } finally {
+        fs.rmSync(t.dir, { recursive: true, force: true });
+      }
+    });
+
+    it("a failed model attempt's declaration does not mute the successful retry (finding 1c)", async () => {
+      const t = makeBot();
+      try {
+        await t.transport.say("remember this chat");
+        t.transport.pushed.length = 0;
+        const tools = outcomeTools(t);
+        let attempt = 0;
+        // Two model specs so the cascade genuinely walks to a second attempt.
+        const cascade = t.cascade as unknown as Record<string, ReturnType<typeof vi.fn>>;
+        cascade.chainFor.mockReturnValue(["ollama/a", "ollama/b"]);
+        cascade.firstHealthy.mockReturnValue("ollama/a");
+        cascade.nextCandidate.mockReturnValue("ollama/b");
+        cascade.resolveModel.mockReturnValue({ id: "m" });
+        t.promptSpy.mockImplementation(async () => {
+          attempt += 1;
+          if (attempt === 1) {
+            // Failed attempt declares "unchanged" and then errors — it must not stick.
+            await tools.get("scheduled_outcome")!.execute("t", { outcome: "unchanged" }, undefined, undefined, {} as never);
+            t.emitSessionEvent({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "" }], stopReason: "error", errorMessage: "429 rate limited" }] });
+            return;
+          }
+          // The retry produces a useful result but declares NOTHING. The failed attempt's
+          // stale "unchanged" must not mute it.
+          t.emitSessionEvent({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "recovered result" }], stopReason: "stop" }] });
+        });
+        await t.bot.deliverFire(WORK_JOB, false);
+        expect(attempt).toBeGreaterThanOrEqual(2);
+        // The retry's useful output surfaces; the failed attempt's "unchanged" did not mute it.
+        expect(t.transport.pushed.map((p) => p.opts.text)).toContain("recovered result");
+      } finally {
+        fs.rmSync(t.dir, { recursive: true, force: true });
+      }
+    });
+
+    // ── pibot-93y3 finding 2: textless actionable declaration must surface ────────────
+    for (const outcome of ["failed", "blocked", "changed", "decision"] as const) {
+      it(`surfaces a textless ${outcome} declaration once (no note, no text) (finding 2)`, async () => {
+        const t = makeBot();
+        try {
+          await t.transport.say("remember this chat");
+          t.transport.pushed.length = 0;
+          const tools = outcomeTools(t);
+          t.promptSpy.mockImplementation(async () => {
+            const r = await tools.get("scheduled_outcome")!.execute("t", { outcome }, undefined, undefined, {} as never);
+            expect((r.details as { ok?: boolean }).ok).toBe(true);
+            t.emitSessionEvent({ type: "agent_end", messages: [] }); // no terminal text, no note
+          });
+          await t.bot.deliverFire(WORK_JOB, false);
+          // Exactly one owner-facing message, and it is not a silent swallow.
+          const texts = t.transport.pushed.map((p) => p.opts.text);
+          expect(texts).toHaveLength(1);
+          expect(texts[0]).toContain("produced no model output");
+        } finally {
+          fs.rmSync(t.dir, { recursive: true, force: true });
+        }
+      });
+    }
+
+    it("an empty/malformed declaration never mutes a useful result (finding 2)", async () => {
+      const t = makeBot();
+      try {
+        await t.transport.say("remember this chat");
+        t.transport.pushed.length = 0;
+        const tools = outcomeTools(t);
+        t.promptSpy.mockImplementation(async () => {
+          // malformed "unchanged" (bad casing is normalised, but an unknown value is refused)
+          const bad = await tools.get("scheduled_outcome")!.execute("t", { outcome: "nochange" }, undefined, undefined, {} as never);
+          expect((bad.details as { ok?: boolean }).ok).toBe(false);
+          t.emitSessionEvent({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "real result" }], stopReason: "stop" }] });
+        });
+        await t.bot.deliverFire(WORK_JOB, false);
+        expect(t.transport.pushed.map((p) => p.opts.text)).toContain("real result");
+      } finally {
+        fs.rmSync(t.dir, { recursive: true, force: true });
+      }
+    });
+
+    it("a media-marker-only declaration is not a usable fallback for an actionable outcome (finding 2)", async () => {
+      const t = makeBot();
+      try {
+        await t.transport.say("remember this chat");
+        t.transport.pushed.length = 0;
+        const tools = outcomeTools(t);
+        t.promptSpy.mockImplementation(async () => {
+          await tools.get("scheduled_outcome")!.execute("t", { outcome: "blocked" }, undefined, undefined, {} as never);
+          // Media only, no readable copy and no note.
+          t.emitSessionEvent({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "MEDIA: /tmp/x.png" }], stopReason: "stop" }] });
+        });
+        await t.bot.deliverFire(WORK_JOB, false);
+        expect(t.transport.pushed.map((p) => p.opts.text).some((x) => x?.includes("produced no model output"))).toBe(true);
+      } finally {
+        fs.rmSync(t.dir, { recursive: true, force: true });
+      }
+    });
+
+    it("an ordinary earlier reply cannot hide a missing current result (finding 2)", async () => {
+      const t = makeBot();
+      try {
+        await t.transport.say("remember this chat");
+        t.transport.pushed.length = 0;
+        // Seed the SESSION's stored history with an old assistant reply (the real fake session
+        // keeps state.messages), then run a scheduled turn that produces nothing this time. A
+        // receipt that read stale history would be suppressed by "yesterday's answer"; the
+        // receipt must judge THIS occurrence's terminal output instead.
+        const session = (await (t.agents.getOrCreateSession as unknown as () => Promise<unknown>)()) as {
+          agent: { state: { messages: unknown[] } };
+        };
+        session.agent.state.messages = [{ role: "assistant", content: [{ type: "text", text: "yesterday's answer" }] }];
+        t.promptSpy.mockImplementation(async () => {
+          t.emitSessionEvent({ type: "agent_end", messages: [] });
+        });
+        await t.bot.deliverFire(WORK_JOB, false);
+        const texts = t.transport.pushed.map((p) => p.opts.text);
+        expect(texts.some((x) => x?.includes("produced no model output"))).toBe(true);
+        expect(texts).not.toContain("yesterday's answer");
       } finally {
         fs.rmSync(t.dir, { recursive: true, force: true });
       }

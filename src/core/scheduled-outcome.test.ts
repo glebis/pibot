@@ -3,6 +3,7 @@ import {
   ScheduledOutcomeRegistry,
   parseScheduledOutcome,
   scheduledDeliveryDecision,
+  scheduledTurnNeedsReceipt,
 } from "./scheduled-outcome.js";
 
 describe("scheduled outcome declaration parsing (bd pibot-lv77)", () => {
@@ -86,5 +87,76 @@ describe("scheduled outcome registry scoping (bd pibot-lv77)", () => {
     expect(registry.activeFor("assistant", "telegram:42")?.declaration).toEqual({ outcome: "changed" });
     registry.end("assistant", "telegram:42", second);
     expect(registry.activeFor("assistant", "telegram:42")).toBeUndefined();
+  });
+});
+
+// pibot-93y3 finding 1 / finding 2: attempt isolation and observation from THIS occurrence only.
+describe("scheduled outcome attempt isolation (pibot-93y3 finding 1)", () => {
+  it("a failed attempt's declaration does not mute the successful retry", () => {
+    const registry = new ScheduledOutcomeRegistry();
+    registry.begin("assistant", "telegram:42", { id: "sc1", kind: "task" });
+    registry.declare("assistant", "telegram:42", { outcome: "unchanged" }); // failed attempt declared a no-op
+    registry.beginAttempt("assistant", "telegram:42"); // cascade retry
+    expect(registry.activeFor("assistant", "telegram:42")?.declaration).toBeUndefined();
+    registry.declare("assistant", "telegram:42", { outcome: "failed", note: "retry failed too" });
+    expect(registry.activeFor("assistant", "telegram:42")?.declaration).toEqual({ outcome: "failed", note: "retry failed too" });
+  });
+
+  it("clears the previous attempt's terminal observation on a retry", () => {
+    const registry = new ScheduledOutcomeRegistry();
+    registry.begin("assistant", "telegram:42", { id: "sc1", kind: "task" });
+    registry.declare("assistant", "telegram:42", { outcome: "unchanged" });
+    registry.noteTerminal("assistant", "telegram:42", { hasReadableText: true, hasMedia: false });
+    registry.beginAttempt("assistant", "telegram:42");
+    expect(registry.snapshot("assistant", "telegram:42")).toBeUndefined();
+  });
+
+  it("a declaration from a stale attempt is not attributed to the live attempt", () => {
+    const registry = new ScheduledOutcomeRegistry();
+    registry.begin("assistant", "telegram:42", { id: "sc1", kind: "task" });
+    registry.declare("assistant", "telegram:42", { outcome: "unchanged" });
+    registry.beginAttempt("assistant", "telegram:42"); // the previous declaration belongs to attempt 0
+    expect(registry.activeFor("assistant", "telegram:42")?.declaration).toBeUndefined();
+  });
+});
+
+describe("scheduled receipt decision from THIS occurrence (pibot-93y3 finding 2)", () => {
+  const unchanged = { outcome: "unchanged" } as const;
+  const failed = { outcome: "failed", note: "503" } as const;
+
+  it("suppresses the receipt for a declared no-op", () => {
+    const decision = scheduledDeliveryDecision({ declaration: unchanged, hasText: false });
+    expect(scheduledTurnNeedsReceipt({ declaration: unchanged, decision, hasReadableText: false, hasMedia: false })).toBe(false);
+  });
+
+  it("suppresses the receipt for a declared failure delivered from its note", () => {
+    const decision = scheduledDeliveryDecision({ declaration: failed, hasText: false });
+    expect(scheduledTurnNeedsReceipt({ declaration: failed, decision, hasReadableText: false, hasMedia: false })).toBe(false);
+  });
+
+  it("reports a declared failure with no note and no text (does not silently swallow it)", () => {
+    const declaration = { outcome: "failed" } as const;
+    const decision = scheduledDeliveryDecision({ declaration, hasText: false });
+    expect(scheduledTurnNeedsReceipt({ declaration, decision, hasReadableText: false, hasMedia: false })).toBe(true);
+  });
+
+  it("reports a declared failure whose only output is a media marker (not a usable payload)", () => {
+    // a media marker was stripped before this point, so hasReadableText is false and no note exists
+    const declaration = { outcome: "blocked" } as const;
+    const decision = scheduledDeliveryDecision({ declaration, hasText: false });
+    expect(scheduledTurnNeedsReceipt({ declaration, decision, hasReadableText: false, hasMedia: true })).toBe(true);
+  });
+
+  it("does not report a turn that produced usable current output", () => {
+    const decision = scheduledDeliveryDecision({ hasText: true });
+    expect(scheduledTurnNeedsReceipt({ decision, hasReadableText: true, hasMedia: false })).toBe(false);
+  });
+
+  it("does not invent a wedge for an undeclared media-only turn", () => {
+    expect(scheduledTurnNeedsReceipt({ hasReadableText: false, hasMedia: true })).toBe(false);
+  });
+
+  it("reports when no terminal observation was recorded at all", () => {
+    expect(scheduledTurnNeedsReceipt(undefined)).toBe(true);
   });
 });

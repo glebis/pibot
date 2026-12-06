@@ -68,7 +68,7 @@ import { formatTranscriptionPlan, planTranscription, LONG_AUDIO_THRESHOLD_SEC, L
 import { correctRelativeDateClaims } from "./relative-date-guard.js";
 import { DISPLAY_TIME_ZONE } from "./time-zone.js";
 import { scheduledDigestBrief } from "./digest-contract.js";
-import { scheduledDeliveryDecision, SCHEDULED_OUTCOME_TOOL, type ScheduledDeliveryDecision, type ScheduledOutcomeRegistry } from "./scheduled-outcome.js";
+import { scheduledDeliveryDecision, scheduledTurnNeedsReceipt, SCHEDULED_OUTCOME_TOOL, type ScheduledDeliveryDecision, type ScheduledOutcomeRegistry, type ScheduledTurnObservation } from "./scheduled-outcome.js";
 import { transcriptionGuardForInstructions } from "../plugins/transcription-exec-guard-plugin.js";
 import { DEFAULT_EXEC_ALLOWLIST } from "../plugins/exec-plugin.js";
 import { bumpWidgetDemoState, buildWidgetDemoHtml, initialWidgetDemoState, parseWidgetDemoState, widgetRequestOk, widgetHtmlWithinCaps, WIDGET_DEMO_COOLDOWN_MS, type WidgetQueryEvent } from "./widgets.js";
@@ -134,6 +134,30 @@ interface InFlightAgentRun {
   label: string;
   startedAt: number;
   result: Promise<string>;
+}
+
+/** Prompt options for one agent turn. Shared by promptAgent/promptAgentUnlocked so a new
+ *  non-positional flag (e.g. the scheduled-attempt boundary) threads without duplicating the
+ *  long inline type. */
+interface PromptOptions {
+  textOnly?: boolean;
+  images?: ImageContent[];
+  recoveringDeadLetter?: boolean;
+  source?: DeadLetterSource;
+  voiceTurn?: boolean;
+  interactiveOnly?: boolean;
+  noReplay?: boolean;
+  reply?: ReplyContext;
+  /** null disables task acks (non-owner sources); string overrides the ack attribution */
+  taskAckFrom?: string | null;
+  /** id of the message being answered — task acks thread to it */
+  incomingMessageId?: number;
+  /**
+   * Called at the start of each model attempt of a scheduled work-item occurrence, so a
+   * declaration is bound to the attempt that actually produced it (pibot-93y3 finding 1).
+   * Host wiring only; never set by an owner turn.
+   */
+  scheduledAttempt?: () => void;
 }
 
 /** Stable identity of the route a delegated turn delivers to. The same agent/from pair reached
@@ -784,6 +808,8 @@ export class PiBot implements HeartbeatHost {
    * The delivery decision for the scheduled work-item turn currently running in an
    * agent+chat, or undefined when none is active. Reads ONLY the structured declaration a
    * turn recorded through `scheduled_outcome` — never the turn's prose (bd pibot-lv77).
+   * `hasText` is readable text (media markers already stripped), so a media-marker-only
+   * message is never mistaken for a usable composed reply.
    */
   private scheduledGate(agentId: string, chatKey: string, hasText: boolean): ScheduledDeliveryDecision | undefined {
     const active = this.scheduledOutcomeRegistry()?.activeFor(agentId, chatKey);
@@ -1602,7 +1628,11 @@ export class PiBot implements HeartbeatHost {
     const wkey = `${agentId}::${ck}`;
     if (!this.wired.has(wkey)) {
       this.wired.add(wkey);
-      session.subscribe((ev) => this.onSessionEvent(t, chatId, agentId, ev, opts.suppressEventDelivery === true));
+      // Bind event delivery to THIS session's canonical cache key (`ck`), not a re-derived
+      // transport:chatId: a delegated/pair session can share a real transport+chat with the
+      // canonical session yet have a different key, and its events must never be judged against
+      // (or write into) the canonical session's scheduled scope (pibot-93y3 finding 3).
+      session.subscribe((ev) => this.onSessionEvent(t, chatId, agentId, ev, opts.suppressEventDelivery === true, ck));
     }
     return session;
   }
@@ -1635,8 +1665,12 @@ export class PiBot implements HeartbeatHost {
     if (inventory) this.deps.events.log(agentId, "system", `${where}: ${formatSessionInventory(inventory)}`);
   }
 
-  private onSessionEvent(t: Transport, chatId: string, agentId: string, ev: AgentSessionEvent, suppressDelivery = false): void {
-    const voice=this.activeVoiceTurns.get(`${agentId}::${this.chatKey(t,chatId)}`);
+  private onSessionEvent(t: Transport, chatId: string, agentId: string, ev: AgentSessionEvent, suppressDelivery = false, sessionChatKey?: string): void {
+    // The session's OWN identity (the chatKey it was built with, e.g. a delegated pair key) —
+    // never re-derived from transport+chat, which two sessions can share while having distinct
+    // cache keys (pibot-93y3 finding 3). The scheduled gate keys off exactly this identity.
+    const ck = sessionChatKey ?? this.chatKey(t, chatId);
+    const voice=this.activeVoiceTurns.get(`${agentId}::${ck}`);
     if(voice && !this.voiceBindings().some(b=>b.agentId===agentId&&b.chatKey===voice.input.chatKey)) {voice.detached=true;return;}
     if (ev.type === "agent_start") {
       t.setTyping?.(chatId, true);
@@ -1656,7 +1690,7 @@ export class PiBot implements HeartbeatHost {
       t.setTyping?.(chatId, false);
       t.setWorking?.(chatId, false);
       const messages = (ev as { messages?: unknown[] }).messages ?? [];
-      const key = `${agentId}::${this.chatKey(t, chatId)}`;
+      const key = `${agentId}::${ck}`;
       const terminalAssistant = lastAssistantMessage(messages);
       const text = terminalAssistant ? extractAssistantText([terminalAssistant]) : null;
       const err = terminalAssistant ? lastAssistantError([terminalAssistant]) : null;
@@ -1665,61 +1699,64 @@ export class PiBot implements HeartbeatHost {
         this.deps.events.log(agentId, "system", `failed turn: ${truncate(err, 200)}`);
       } else {
         this.sessionTurnFailures.delete(key);
+        // Split media markers FIRST: a media marker is not readable text, so the scheduled gate
+        // and the receipt must judge readable copy, not the raw string (pibot-93y3 finding 2).
+        const { text: cleanText, media } = splitMediaLines(text ?? "");
+        const readable = cleanText.trim();
         // Scheduled work-item outcome gate (bd pibot-lv77): a turn that declared a
         // structured "unchanged" keeps its composed text internal, and a changed/blocked run
         // that supplied only a note is delivered from that note. A turn with no declaration
         // is untouched, so an older prompt or a model that ignores the tool still delivers.
-        const gate = this.scheduledGate(agentId, this.chatKey(t, chatId), Boolean(text));
+        const gate = this.scheduledGate(agentId, ck, Boolean(readable));
+        // Record what THIS attempt's terminal message actually delivered, so the post-turn
+        // receipt judges the current occurrence — never older session history (finding 2).
+        this.scheduledOutcomeRegistry()?.noteTerminal(agentId, ck, {
+          ...(gate ? { decision: gate } : {}),
+          hasReadableText: Boolean(readable),
+          hasMedia: media.length > 0,
+        });
         if (gate?.suppressFinal) {
+          // A declared successful no-op keeps both its composed text AND any media internal.
           this.deps.events.log(agentId, "system", `scheduled outcome ${gate.reason} — owner not messaged${text ? " (composed text withheld)" : ""}`);
           return;
         }
         if (suppressDelivery) return;
-        if (!text && gate?.hostText) {
-          const delivery = this.deliverTurnText(t, chatId, agentId, gate.hostText);
-          this.pendingPushes.set(key, delivery);
-          void delivery.catch((e) => console.error("[bot] push failed:", e));
-          this.deps.events.log(agentId, "message", truncate(gate.hostText, 200));
-          return;
-        }
-        if (text) {
-          // Delegated turn: agentTurn owns delivery to the original invoking chat, so this
-          // session's own bot chat must not also receive the reply/media (bd pibot-0xpf.5).
-          const { text: cleanText, media } = splitMediaLines(text);
-
-          for (const source of media) {
-            if (!t.sendMedia) {
-              // Silent skip here made MEDIA attachments vanish without a trace
-              // (Sep 16: creator's SRT/VTT never reached the owner while the
-              // text pushed fine). Record the drop where the agent can see it.
-              this.deps.events.log(agentId, "system", `media dropped: transport "${t.name}" has no sendMedia — file: ${truncate(source, 120)}`);
-              continue;
-            }
-            // Oversized local files never fit Telegram (20MB pibot cap) — a doomed
-            // upload attempt only wastes a minute. Owner decision 2026-09-23:
-            // private tailnet link instead (signed, expiring, tailnet-only).
-            const size = localFileSize(source);
-            if (size != null && size > MEDIA_MAX_BYTES) {
-              void this.deliverLargeFileLink(t, chatId, agentId, source, size).catch((e) => console.error("[bot] large-file link failed:", e));
-              continue;
-            }
-            void t.sendMedia(chatId, source).then(
-              () => this.deps.events.log(agentId, "media", `sent ${truncate(source, 140)} via ${t.name} → ${chatId}`),
-              (e) => {
-                // A failed attachment used to reach nobody but the console: the text
-                // went out, the file did not, and the owner had no way to know.
-                const file = source.split("/").pop() ?? source;
-                this.deps.events.log(agentId, "system", `media send failed: ${truncate(source, 120)} — ${truncate(errorMessage(e), 160)}`);
-                void t.push(chatId, { text: `⚠️ couldn't deliver the attachment \`${truncate(file, 80)}\` — the text above is complete, but re-ask if you need the file.` }).catch(() => {});
-              },
-            );
+        // The single owner-facing line: the turn's readable copy, else the declared note.
+        const finalText = readable || gate?.hostText || "";
+        // Delegated turn: agentTurn owns delivery to the original invoking chat, so this
+        // session's own bot chat must not also receive the reply/media (bd pibot-0xpf.5).
+        for (const source of media) {
+          if (!t.sendMedia) {
+            // Silent skip here made MEDIA attachments vanish without a trace
+            // (Sep 16: creator's SRT/VTT never reached the owner while the
+            // text pushed fine). Record the drop where the agent can see it.
+            this.deps.events.log(agentId, "system", `media dropped: transport "${t.name}" has no sendMedia — file: ${truncate(source, 120)}`);
+            continue;
           }
-          if (!cleanText.trim()) return;
-          const delivery = this.deliverTurnText(t, chatId, agentId, cleanText);
-          this.pendingPushes.set(key, delivery);
-          void delivery.catch((e) => console.error("[bot] push failed:", e));
-          this.deps.events.log(agentId, "message", truncate(cleanText, 200));
+          // Oversized local files never fit Telegram (20MB pibot cap) — a doomed
+          // upload attempt only wastes a minute. Owner decision 2026-09-23:
+          // private tailnet link instead (signed, expiring, tailnet-only).
+          const size = localFileSize(source);
+          if (size != null && size > MEDIA_MAX_BYTES) {
+            void this.deliverLargeFileLink(t, chatId, agentId, source, size).catch((e) => console.error("[bot] large-file link failed:", e));
+            continue;
+          }
+          void t.sendMedia(chatId, source).then(
+            () => this.deps.events.log(agentId, "media", `sent ${truncate(source, 140)} via ${t.name} → ${chatId}`),
+            (e) => {
+              // A failed attachment used to reach nobody but the console: the text
+              // went out, the file did not, and the owner had no way to know.
+              const file = source.split("/").pop() ?? source;
+              this.deps.events.log(agentId, "system", `media send failed: ${truncate(source, 120)} — ${truncate(errorMessage(e), 160)}`);
+              void t.push(chatId, { text: `⚠️ couldn't deliver the attachment \`${truncate(file, 80)}\` — the text above is complete, but re-ask if you need the file.` }).catch(() => {});
+            },
+          );
         }
+        if (!finalText) return;
+        const delivery = this.deliverTurnText(t, chatId, agentId, finalText);
+        this.pendingPushes.set(key, delivery);
+        void delivery.catch((e) => console.error("[bot] push failed:", e));
+        this.deps.events.log(agentId, "message", truncate(finalText, 200));
       }
     }
   }
@@ -2145,7 +2182,7 @@ export class PiBot implements HeartbeatHost {
     chatId: string,
     agentId: string,
     text: string,
-    opts: { textOnly?:boolean; images?:ImageContent[]; recoveringDeadLetter?: boolean; source?: DeadLetterSource; voiceTurn?: boolean; interactiveOnly?:boolean; noReplay?:boolean; reply?: ReplyContext; /** null disables task acks (non-owner sources); string overrides the ack attribution */ taskAckFrom?: string | null; /** id of the message being answered — task acks thread to it */ incomingMessageId?: number } = {},
+    opts: PromptOptions = {},
   ): Promise<void> {
     return this.canonicalTurns.run(`${agentId}::${this.chatKey(t,chatId)}`,()=>this.promptAgentUnlocked(t,chatId,agentId,text,opts));
   }
@@ -2155,7 +2192,7 @@ export class PiBot implements HeartbeatHost {
     chatId: string,
     agentId: string,
     text: string,
-    opts: { textOnly?:boolean; images?:ImageContent[]; recoveringDeadLetter?: boolean; source?: DeadLetterSource; voiceTurn?: boolean; interactiveOnly?:boolean; noReplay?:boolean; reply?: ReplyContext; /** null disables task acks (non-owner sources); string overrides the ack attribution */ taskAckFrom?: string | null; /** id of the message being answered — task acks thread to it */ incomingMessageId?: number } = {},
+    opts: PromptOptions = {},
   ): Promise<void> {
     const ck = this.chatKey(t, chatId);
     if(!opts.voiceTurn&&!opts.interactiveOnly) this.rememberChat(agentId, ck);
@@ -2196,7 +2233,7 @@ export class PiBot implements HeartbeatHost {
       const activeGoal = this.goals.get(ck);
       if (!opts.voiceTurn && !opts.interactiveOnly && activeGoal && activeGoal.status === "active") styled = `${styled}\n\n${renderGoalBlock(activeGoal)}`;
       // followUp: concurrent messages queue behind the running turn instead of erroring
-      await this.turnWithCascade(t, chatId, agentId, session, ck, replyPrefix(opts.reply, styled), opts.recoveringDeadLetter ?? false, opts.noReplay||opts.voiceTurn||false, opts.source ?? "user", opts.images);
+      await this.turnWithCascade(t, chatId, agentId, session, ck, replyPrefix(opts.reply, styled), opts.recoveringDeadLetter ?? false, opts.noReplay||opts.voiceTurn||false, opts.source ?? "user", opts.images, opts.scheduledAttempt);
       // The goal loop: every turn that is genuinely about this chat gets judged —
       // owner turns and the loop's own continuations, never scheduler/heartbeat/handoff
       // traffic. Recursion IS the loop and is bounded by the goal's own turn budget.
@@ -2262,6 +2299,9 @@ export class PiBot implements HeartbeatHost {
     noReplay = false,
     source: DeadLetterSource = "user",
     images?: ImageContent[],
+    /** scheduled occurrence: mark each model attempt so a failed attempt's declaration cannot
+     *  mute the retry that succeeds (pibot-93y3 finding 1). No-op for ordinary turns. */
+    scheduledAttempt?: () => void,
   ): Promise<void> {
     const cascade = this.deps.cascade;
     const attempts: string[] = [];
@@ -2269,6 +2309,7 @@ export class PiBot implements HeartbeatHost {
     if (!cascade) {
       this.sessionTurnFailures.delete(`${agentId}::${ck}`);
       if(images?.length&&!session.model?.input.includes('image'))throw new ChatAttachmentError('This model does not support images. Choose an image-capable model.');
+      scheduledAttempt?.();
       await session.prompt(envelope(text), images?.length?{images,...(noReplay?{}:{streamingBehavior:'followUp' as const})}:noReplay?undefined:{streamingBehavior:'followUp'});
       if(noReplay && this.sessionTurnFailures.has(`${agentId}::${ck}`)) throw new Error('voice_turn_failed');
       return;
@@ -2328,6 +2369,7 @@ export class PiBot implements HeartbeatHost {
       await session.setModel(voiceModel);
       this.sessionTurnFailures.delete(wkey);
       if(images?.length&&!session.model?.input.includes('image'))throw new ChatAttachmentError('This model does not support images. Choose an image-capable model.');
+      scheduledAttempt?.();
       if(images?.length)await session.prompt(envelope(text),{images});
       else await session.prompt(envelope(text));
       if(this.sessionTurnFailures.has(wkey)) throw new Error('voice_turn_failed');
@@ -2356,6 +2398,9 @@ export class PiBot implements HeartbeatHost {
         : `[cascade] Internal: the previous attempt hit a provider error${failedSpec ? ` on ${failedSpec}` : ""} — continue answering the user's last message with the switched model. Do not mention models, errors, or failover.`;
       try {
         this.sessionTurnFailures.delete(wkey);
+        // Fresh attempt boundary: a declaration from a failed attempt must not mute the
+        // retry or hide its actionable failure (pibot-93y3 finding 1).
+        scheduledAttempt?.();
         await session.prompt(envelope(body), { streamingBehavior: "followUp" });
       } catch (e) {
         thrown = errorMessage(e);
@@ -3827,21 +3872,16 @@ export class PiBot implements HeartbeatHost {
           // into [] here.
           const occurrenceAt = job.firing?.dueAtAtFire ?? job.dueAt;
           const digestBrief = workItem ? scheduledDigestBrief(job, { timeZone: DISPLAY_TIME_ZONE, occurrenceAt }) : undefined;
-          // Open the structured-outcome scope for exactly this turn. Agent+chat keying means the
-          // long-lived cached session reports into THIS occurrence; cleared in finally so a later
-          // owner chat turn is never muted by a stale scope.
-          const registry = workItem ? this.scheduledOutcomeRegistry() : undefined;
-          const token = registry?.begin(job.agentId, ck, { id: job.id, kind: job.kind });
-          let declared: boolean;
-          try {
-            await this.promptAgent(t, chatId, job.agentId, digestBrief ? `${directive}\n\n${digestBrief}` : directive);
-            // Read the declaration BEFORE the scope is cleared: a declared outcome means the
-            // turn is not a wedged/empty run, so the missed-output receipt must not fire.
-            declared = registry?.activeFor(job.agentId, ck)?.declaration !== undefined;
-          } finally {
-            if (registry && token !== undefined) registry.end(job.agentId, ck, token);
+          const prompt = digestBrief ? `${directive}\n\n${digestBrief}` : directive;
+          if (workItem) {
+            // A work item opens its structured-outcome scope INSIDE the canonical serialized
+            // lane (pibot-93y3 finding 1): an ordinary owner turn or a second queued watcher
+            // for the same agent+chat must never see or overwrite this occurrence's scope.
+            const observation = await this.promptScheduledTurn(t, chatId, job.agentId, prompt, { id: job.id, kind: job.kind });
+            await this.scheduledTurnReceipt(t, chatId, job, observation);
+          } else {
+            await this.promptAgent(t, chatId, job.agentId, prompt);
           }
-          await this.scheduledTurnReceipt(t, ck, chatId, job, declared);
           return;
         }
       }
@@ -3872,21 +3912,52 @@ export class PiBot implements HeartbeatHost {
   }
 
   /**
-   * Missed-run receipt (scoped fix #3): a scheduled agent-wake whose turn produced NO model
+   * Run one scheduled work-item occurrence with its structured-outcome scope open, INSIDE the
+   * canonical serialized lane for this agent+chat (pibot-93y3 finding 1). The scope is opened
+   * after the lane is held, so an ordinary owner prompt or a second queued watcher can never
+   * see or overwrite it. Each model attempt gets a fresh attempt boundary (a failed attempt's
+   * declaration must not mute the retry), and a throw still clears the scope. Returns the
+   * terminal observation for THIS occurrence so the caller can decide the missed-run receipt.
+   */
+  private async promptScheduledTurn(
+    t: Transport,
+    chatId: string,
+    agentId: string,
+    text: string,
+    job: { id: string; kind: string },
+  ): Promise<ScheduledTurnObservation | undefined> {
+    const registry = this.scheduledOutcomeRegistry();
+    const ck = this.chatKey(t, chatId);
+    return this.canonicalTurns.run(`${agentId}::${ck}`, async () => {
+      if (!registry) {
+        await this.promptAgentUnlocked(t, chatId, agentId, text);
+        return undefined;
+      }
+      const token = registry.begin(agentId, ck, job);
+      try {
+        await this.promptAgentUnlocked(t, chatId, agentId, text, { scheduledAttempt: () => registry.beginAttempt(agentId, ck) });
+        return registry.snapshot(agentId, ck);
+      } finally {
+        registry.end(agentId, ck, token);
+      }
+    });
+  }
+
+  /**
+   * Missed-run receipt (scoped fix #3): a scheduled agent-wake whose turn produced NO usable
    * output (wedged/empty session — researcher Oct 12–20 pattern) would otherwise look delivered
    * while nothing ran. Dead-lettered wakes keep their own honest all-models-down notice; this
-   * covers the turn-completed-but-empty case. Best effort — never throws out of deliverFire.
+   * covers the turn-completed-with-nothing-usable case. Best effort — never throws out of deliverFire.
    *
-   * A turn that declared a structured outcome (bd pibot-lv77) is NOT a wedged run: an explicit
-   * "unchanged" writes no text by design, and a changed/blocked declaration delivered its note
-   * to the owner already. `declared` suppresses the receipt for exactly those turns.
+   * The decision is made from THIS occurrence's terminal observation (bd pibot-lv77 / pibot-93y3
+   * finding 2), never from older session history: a declared successful no-op and a declared
+   * change delivered from its note suppress the receipt; a declared actionable outcome with
+   * neither readable text nor a note still reports the occurrence; a turn that produced usable
+   * current output is delivered, not flagged.
    */
-  private async scheduledTurnReceipt(t: Transport, chatKey: string, chatId: string, job: Schedule, declared = false): Promise<void> {
+  private async scheduledTurnReceipt(t: Transport, chatId: string, job: Schedule, observation: ScheduledTurnObservation | undefined): Promise<void> {
     try {
-      if (declared) return;
-      const session = await this.sessionFor(t, chatId, job.agentId, chatKey);
-      const out = extractAssistantTextFromSession(session);
-      if (out && out.trim()) return;
+      if (!scheduledTurnNeedsReceipt(observation)) return;
       this.deps.events.log(job.agentId, "system", `scheduled item “${job.title}” (${job.id}) fired but produced no model output — delivered-idle, needs review`);
       await t.push(chatId, {
         text: `⚠︎ Scheduled “${job.title}” fired but produced no model output — no reply, no work. Flagged for review; re-run it by asking ${job.agentId} directly.`,
