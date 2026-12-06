@@ -68,6 +68,7 @@ import { formatTranscriptionPlan, planTranscription, LONG_AUDIO_THRESHOLD_SEC, L
 import { correctRelativeDateClaims } from "./relative-date-guard.js";
 import { DISPLAY_TIME_ZONE } from "./time-zone.js";
 import { scheduledDigestBrief } from "./digest-contract.js";
+import { scheduledDeliveryDecision, SCHEDULED_OUTCOME_TOOL, type ScheduledDeliveryDecision, type ScheduledOutcomeRegistry } from "./scheduled-outcome.js";
 import { transcriptionGuardForInstructions } from "../plugins/transcription-exec-guard-plugin.js";
 import { DEFAULT_EXEC_ALLOWLIST } from "../plugins/exec-plugin.js";
 import { bumpWidgetDemoState, buildWidgetDemoHtml, initialWidgetDemoState, parseWidgetDemoState, widgetRequestOk, widgetHtmlWithinCaps, WIDGET_DEMO_COOLDOWN_MS, type WidgetQueryEvent } from "./widgets.js";
@@ -772,6 +773,22 @@ export class PiBot implements HeartbeatHost {
   /** True when this job's delivery route resolves right now (read-only twin of the validator). */
   canRouteSchedule(job: Pick<Schedule, "agentId" | "chat" | "delivery" | "internal">): boolean {
     return this.scheduleRouteError(job) === undefined;
+  }
+
+  /** The shared scheduled-outcome scope, when the agent manager exposes one (bd pibot-lv77). */
+  private scheduledOutcomeRegistry(): ScheduledOutcomeRegistry | undefined {
+    return (this.deps.agents as { scheduledOutcomes?: ScheduledOutcomeRegistry }).scheduledOutcomes;
+  }
+
+  /**
+   * The delivery decision for the scheduled work-item turn currently running in an
+   * agent+chat, or undefined when none is active. Reads ONLY the structured declaration a
+   * turn recorded through `scheduled_outcome` — never the turn's prose (bd pibot-lv77).
+   */
+  private scheduledGate(agentId: string, chatKey: string, hasText: boolean): ScheduledDeliveryDecision | undefined {
+    const active = this.scheduledOutcomeRegistry()?.activeFor(agentId, chatKey);
+    if (!active) return undefined;
+    return scheduledDeliveryDecision({ declaration: active.declaration, hasText });
   }
 
   private scheduleRouteError(job: Pick<Schedule, "agentId" | "chat" | "delivery" | "internal">): string | undefined {
@@ -1648,10 +1665,26 @@ export class PiBot implements HeartbeatHost {
         this.deps.events.log(agentId, "system", `failed turn: ${truncate(err, 200)}`);
       } else {
         this.sessionTurnFailures.delete(key);
+        // Scheduled work-item outcome gate (bd pibot-lv77): a turn that declared a
+        // structured "unchanged" keeps its composed text internal, and a changed/blocked run
+        // that supplied only a note is delivered from that note. A turn with no declaration
+        // is untouched, so an older prompt or a model that ignores the tool still delivers.
+        const gate = this.scheduledGate(agentId, this.chatKey(t, chatId), Boolean(text));
+        if (gate?.suppressFinal) {
+          this.deps.events.log(agentId, "system", `scheduled outcome ${gate.reason} — owner not messaged${text ? " (composed text withheld)" : ""}`);
+          return;
+        }
+        if (suppressDelivery) return;
+        if (!text && gate?.hostText) {
+          const delivery = this.deliverTurnText(t, chatId, agentId, gate.hostText);
+          this.pendingPushes.set(key, delivery);
+          void delivery.catch((e) => console.error("[bot] push failed:", e));
+          this.deps.events.log(agentId, "message", truncate(gate.hostText, 200));
+          return;
+        }
         if (text) {
           // Delegated turn: agentTurn owns delivery to the original invoking chat, so this
           // session's own bot chat must not also receive the reply/media (bd pibot-0xpf.5).
-          if (suppressDelivery) return;
           const { text: cleanText, media } = splitMediaLines(text);
 
           for (const source of media) {
@@ -3778,8 +3811,13 @@ export class PiBot implements HeartbeatHost {
           // (task/subject) now lead with an EXECUTE directive and demand an outcome
           // push; reminders and explicit wake:"notify" keep the compose-a-message wake.
           const workItem = (job.kind === "task" || job.kind === "subject") && job.wake !== "notify";
+          // bd pibot-lv77: a work item's outcome is declared STRUCTURALLY through the host tool
+          // so a successful no-op stays internal, while a changed result or an actionable
+          // problem still reaches the owner once. This is the fix for the "no new posts /
+          // closed silently" pushes: the job's quiet contract is honoured without the host
+          // string-matching the agent's prose. Reminders/notify wakes are unchanged.
           const directive = workItem
-            ? `[scheduler] EXECUTE now: “${job.title}” — ${job.detail ?? "(no detail)"}. Run the actual work this turn (delegations included). Do NOT merely announce that the item is due: when done (or blocked), push the outcome to this chat yourself — completed / blocked / failed + a one-line why.`
+            ? `[scheduler] EXECUTE now: “${job.title}” — ${job.detail ?? "(no detail)"}. Run the actual work this turn (delegations included). Do NOT merely announce that the item is due. When the work is done, call ${SCHEDULED_OUTCOME_TOOL} exactly once: choose "unchanged" when this run found nothing new that needs the owner (a successful no-op stays internal — do not compose a message), or "changed"/"blocked"/"failed"/"decision" with a short \`note\` (or your own message) when there is something the owner should see.`
             : `[scheduler] It's time for “${job.title}”${job.detail ? ` — ${job.detail}` : ""}. Compose a short, natural message telling the user this is due now${snoozed ? " (it fired during their snooze — acknowledge that lightly)" : ""}.`;
           // A scheduled digest carries its authorized contract as structured schedule metadata.
           // Forward it verbatim (bd pibot-sfsv) so delegation, a timeout and a late reply all name
@@ -3789,8 +3827,21 @@ export class PiBot implements HeartbeatHost {
           // into [] here.
           const occurrenceAt = job.firing?.dueAtAtFire ?? job.dueAt;
           const digestBrief = workItem ? scheduledDigestBrief(job, { timeZone: DISPLAY_TIME_ZONE, occurrenceAt }) : undefined;
-          await this.promptAgent(t, chatId, job.agentId, digestBrief ? `${directive}\n\n${digestBrief}` : directive);
-          await this.scheduledTurnReceipt(t, ck, chatId, job);
+          // Open the structured-outcome scope for exactly this turn. Agent+chat keying means the
+          // long-lived cached session reports into THIS occurrence; cleared in finally so a later
+          // owner chat turn is never muted by a stale scope.
+          const registry = workItem ? this.scheduledOutcomeRegistry() : undefined;
+          const token = registry?.begin(job.agentId, ck, { id: job.id, kind: job.kind });
+          let declared: boolean;
+          try {
+            await this.promptAgent(t, chatId, job.agentId, digestBrief ? `${directive}\n\n${digestBrief}` : directive);
+            // Read the declaration BEFORE the scope is cleared: a declared outcome means the
+            // turn is not a wedged/empty run, so the missed-output receipt must not fire.
+            declared = registry?.activeFor(job.agentId, ck)?.declaration !== undefined;
+          } finally {
+            if (registry && token !== undefined) registry.end(job.agentId, ck, token);
+          }
+          await this.scheduledTurnReceipt(t, ck, chatId, job, declared);
           return;
         }
       }
@@ -3825,9 +3876,14 @@ export class PiBot implements HeartbeatHost {
    * output (wedged/empty session — researcher Oct 12–20 pattern) would otherwise look delivered
    * while nothing ran. Dead-lettered wakes keep their own honest all-models-down notice; this
    * covers the turn-completed-but-empty case. Best effort — never throws out of deliverFire.
+   *
+   * A turn that declared a structured outcome (bd pibot-lv77) is NOT a wedged run: an explicit
+   * "unchanged" writes no text by design, and a changed/blocked declaration delivered its note
+   * to the owner already. `declared` suppresses the receipt for exactly those turns.
    */
-  private async scheduledTurnReceipt(t: Transport, chatKey: string, chatId: string, job: Schedule): Promise<void> {
+  private async scheduledTurnReceipt(t: Transport, chatKey: string, chatId: string, job: Schedule, declared = false): Promise<void> {
     try {
+      if (declared) return;
       const session = await this.sessionFor(t, chatId, job.agentId, chatKey);
       const out = extractAssistantTextFromSession(session);
       if (out && out.trim()) return;

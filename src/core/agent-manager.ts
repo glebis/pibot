@@ -18,6 +18,8 @@ import {
 import type { CommsHooks } from "../plugins/agent-comms-plugin.js";
 import { autoCompactPlugin } from "../plugins/auto-compact-plugin.js";
 import { sessionSearchPlugin } from "../plugins/session-search-plugin.js";
+import { scheduledOutcomePlugin } from "../plugins/scheduled-outcome-plugin.js";
+import { ScheduledOutcomeRegistry, SCHEDULED_OUTCOME_TOOL } from "./scheduled-outcome.js";
 import type { TelegramSendHooks } from "../plugins/telegram-send-plugin.js";
 import { AvatarArtifactStore, createDefaultAvatarProviders } from "./avatar.js";
 import { createDefaultSpeechProviders, SpeechArtifactStore, type SpeechKind } from "./speech.js";
@@ -136,6 +138,8 @@ export class AgentManager {
   tasks?: TaskLedger;
   /** host STT enablement for transcription-route diagnosis (bd pibot-hn90); metadata only */
   stt?: { hostProviderIds: readonly string[]; groqCredentialPresent: boolean };
+  /** live scheduled work-item outcome scope (bd pibot-lv77); shared with the bot's delivery gate */
+  readonly scheduledOutcomes = new ScheduledOutcomeRegistry();
   private agentsDir: string;
   private vaultDir: string;
   /** shared docs site source root (read-only course content); set by the host from config */
@@ -370,6 +374,14 @@ export class AgentManager {
           // transcripts — including agents created before this existed, without editing
           // private manifests. Read-only and scoped to this agent's own sessions dir.
           sessionSearchPlugin({ sessionsDir: sessionsDir }),
+          // Host-level, not a capability (bd pibot-lv77): a scheduled work-item turn
+          // declares its outcome as structured data so a successful no-op can stay internal.
+          // Keyed by agent+chat so a cached session still carries it after a schedule fires.
+          scheduledOutcomePlugin({
+            registry: this.scheduledOutcomes,
+            agentId,
+            chatKey: `${chat.transport}:${chat.chatId}`,
+          }),
         ],
       });
       await loader.reload();
@@ -382,6 +394,10 @@ export class AgentManager {
         console.warn(`[${agentId}] model "${agent.manifest.model}" unavailable: ${errorMessage(e)} — auto-picking`);
         model = undefined;
       }
+      // The host-level `scheduled_outcome` tool must be NAMED in the allowlist: an explicit
+      // tool list otherwise filters out extension tools, so a scheduled turn could not
+      // declare "unchanged" (bd pibot-lv77). It is host wiring, not an agent grant.
+      const sessionTools = [...new Set([...capabilitySet.sessionTools, SCHEDULED_OUTCOME_TOOL])];
       const { session, modelFallbackMessage } = await createAgentSession({
         cwd: sessionCwd,
         agentDir: getAgentDir(),
@@ -389,9 +405,9 @@ export class AgentManager {
         model,
         thinkingLevel: agent.manifest.thinking ?? "off",
         tools: [
-          ...capabilitySet.sessionTools,
+          ...sessionTools,
         ],
-        customTools: capabilitySet.sessionTools.includes("bash")
+        customTools: sessionTools.includes("bash")
           ? [scrubbedBashTool(sessionCwd, agent.manifest.envPassthrough) as unknown as ToolDefinition]
           : [],
         resourceLoader: loader,
@@ -412,7 +428,7 @@ export class AgentManager {
     this.noteSessionBuilt(agentId, chatKey);
     // capture the ACTUAL authorised capability set this build produced, keyed to this exact
     // chat (bd pibot-4wq1) — the real host path, read back from the session object itself.
-    this.captureSessionInventory(agentId, chatKey, session, capabilitySet);
+    this.captureSessionInventory(agentId, chatKey, session, { ...capabilitySet, sessionTools });
     return session;
   }
 

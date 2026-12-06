@@ -79,7 +79,9 @@ describe("built-session capability inventory (bd pibot-4wq1)", () => {
     expect(inv.evidence).toBe("live-session");
     expect(inv.capabilities).toEqual(["memory", "dictionary"]);
     expect(inv.unavailable).toEqual(["commitments"]);
-    expect(inv.activeTools).toEqual(["memory_save", "memory_recall", "dictionary_add", "dictionary_list", "dictionary_remove"]);
+    // Every session carries the host-level scheduled_outcome tool (bd pibot-lv77), named in the
+    // allowlist so an explicit tool list does not filter it out.
+    expect(inv.activeTools).toEqual(["memory_save", "memory_recall", "dictionary_add", "dictionary_list", "dictionary_remove", "scheduled_outcome"]);
     expect(inv.authorisedTools).toEqual(inv.activeTools);
     expect(inv.activeTools).not.toContain("commitment_capture"); // an unavailable grant is never exposed
     expect(inv.capabilityContext).toContain("memory_save");
@@ -93,7 +95,7 @@ describe("built-session capability inventory (bd pibot-4wq1)", () => {
     await build();
     const inv = mgr.sessionInventory("alpha", "telegram:1")!;
     expect(inv.evidence).toBe("live-session");
-    expect(inv.activeTools).toEqual(["memory_save", "memory_recall", "dictionary_add", "dictionary_list"]);
+    expect(inv.activeTools).toEqual(["memory_save", "memory_recall", "dictionary_add", "dictionary_list", "scheduled_outcome"]);
     expect(inv.authorisedTools).toContain("dictionary_remove"); // requested by the build, absent from the live session
   });
 
@@ -121,7 +123,7 @@ describe("built-session capability inventory (bd pibot-4wq1)", () => {
     const rebuilt = mgr.sessionInventory("alpha", "telegram:1")!;
     expect(rebuilt.stale).toBe(false);
     expect(rebuilt.capabilities).toEqual(["memory", "dictionary"]);
-    expect(rebuilt.activeTools).toEqual(["memory_save", "memory_recall", "dictionary_add", "dictionary_list", "dictionary_remove"]);
+    expect(rebuilt.activeTools).toEqual(["memory_save", "memory_recall", "dictionary_add", "dictionary_list", "dictionary_remove", "scheduled_outcome"]);
     expect(rebuilt.unavailable).toEqual(["commitments"]);
     expect(rebuilt.activeTools).not.toContain("commitment_capture");
   });

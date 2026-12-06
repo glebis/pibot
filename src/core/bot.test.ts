@@ -13,6 +13,8 @@ import type { ModelCascade } from "./cascade.js";
 import type { PushOptions, ReplyContext, Schedule, Transport, IncomingMedia, DeliveryReceipt } from "./types.js";
 import type { QuestionAnswer, QuestionSpec } from "./questions.js";
 import { draftReviewPlugin } from "../plugins/draft-review-plugin.js";
+import { ScheduledOutcomeRegistry } from "./scheduled-outcome.js";
+import { scheduledOutcomePlugin } from "../plugins/scheduled-outcome-plugin.js";
 import { OWNER_CHAT_ID, ownerChatKey } from "../test-fixtures.js";
 import { testTmpDir } from "../test-temp.js";
 import { transcriptionPolicyMarker } from "./transcription-policy.js";
@@ -175,6 +177,9 @@ function fakeAgentManager(promptSpy = vi.fn()) {
   } as unknown as AgentSession;
   const agents = {
     sessions: new Map<string, AgentSession>(),
+    // Production AgentManager exposes this shared registry (bd pibot-lv77); the bot's delivery
+    // gate reads it, so the fake must carry a REAL one for the integrated tests.
+    scheduledOutcomes: new ScheduledOutcomeRegistry(),
     createAgent: vi.fn(() => undefined),
     resetSession: vi.fn(async () => {}),
     discover: vi.fn(async () => {}),
@@ -960,7 +965,10 @@ describe("PiBot fire delivery", () => {
     expect(workArg).toContain("[scheduler] EXECUTE now:");
     expect(workArg).toContain("research digest");
     expect(workArg).toContain("Do NOT merely announce that the item is due");
-    expect(workArg).toContain("completed / blocked / failed");
+    // bd pibot-lv77: the work item declares a STRUCTURED outcome so a successful no-op can
+    // stay internal, instead of a prose "push completed / blocked / failed".
+    expect(workArg).toContain("scheduled_outcome");
+    expect(workArg).toContain("unchanged");
     expect(workArg).not.toContain("Compose a short, natural message");
     // reminder kind: compose-a-message wake preserved
     t.promptSpy.mockClear();
@@ -1177,6 +1185,164 @@ describe("PiBot fire delivery", () => {
     const arg = t.promptSpy.mock.calls[0][0] as string;
     expect(arg).toContain("wake me to compose");
   });
+
+  // ─── scheduled quiet-on-no-change (bd pibot-lv77) ──────────────────────────
+  // Dec 5 09:20 / 21:20 CET: a channel-watcher task's "no new posts / closed silently"
+  // contract conflicted with deliverFire telling every work item to push its outcome. These
+  // tests drive the REAL registered `scheduled_outcome` tool + the REAL deliverFire → agent_end
+  // delivery gate (a mocked session emits the agent_end the host would), so the quiet path is
+  // proven through the integration, not a helper mirroring the decision function.
+  describe("scheduled work-item outcome gate", () => {
+    const WORK_JOB = {
+      id: "sc_watch", agentId: "assistant", chat: { transport: "mock", chatId: "42" },
+      title: "channel watcher", detail: "notify only when a new post appears", kind: "task" as const,
+      dueAt: Date.now(), wake: "normal" as const, delivery: "agent" as const,
+      status: "pending" as const, createdAt: 0, firedCount: 1,
+    };
+
+    /** Register the REAL `scheduled_outcome` tool over the session's shared registry, exactly
+     *  as the host-level extension does, so the test drives the actual tool. */
+    function outcomeTools(t: ReturnType<typeof makeBot>): Map<string, ToolDefinition<any, any>> {
+      const registry = (t.agents as unknown as { scheduledOutcomes: ScheduledOutcomeRegistry }).scheduledOutcomes;
+      const tools = new Map<string, ToolDefinition<any, any>>();
+      const ext = scheduledOutcomePlugin({ registry, agentId: "assistant", chatKey: "mock:42" });
+      const factory = typeof ext === "function" ? ext : ext.factory;
+      factory({
+        registerTool: (tool: ToolDefinition<any, any>) => tools.set(tool.name, tool),
+        registerCommand: vi.fn(), on: vi.fn(),
+      } as unknown as ExtensionAPI);
+      return tools;
+    }
+
+    it("keeps a successful zero-change run internal (no owner message, no wedge receipt)", async () => {
+      const t = makeBot();
+      try {
+        await t.transport.say("remember this chat");
+        t.transport.pushed.length = 0;
+        // The scheduled turn declares "unchanged"; even a composed no-op line stays internal.
+        const tools = outcomeTools(t);
+        const composed = "No new posts — closed silently.";
+        (t.agents.getOrCreateSession as ReturnType<typeof vi.fn>).mockImplementation(async () => ({
+          agent: { state: { messages: [{ role: "assistant", content: [{ type: "text", text: composed }], stopReason: "stop" }] } },
+          prompt: vi.fn(async () => {
+            const r = await tools.get("scheduled_outcome")!.execute("t", { outcome: "unchanged" }, undefined, undefined, {} as never);
+            expect((r.details as { ok?: boolean } | undefined)?.ok).toBe(true);
+            // Deliver the agent_end the SDK would emit for the turn with that composed text.
+            (t.bot as unknown as { onSessionEvent: (tr: unknown, chatId: string, agentId: string, ev: unknown, suppress?: boolean) => void })
+              .onSessionEvent(t.transport, "42", "assistant", { type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: composed }], stopReason: "stop" }] });
+          }),
+          setModel: vi.fn(async () => {}), subscribe: vi.fn(() => () => {}), isStreaming: false,
+        }));
+        await t.bot.deliverFire(WORK_JOB, false);
+        // the composed no-op text and the wedge receipt are both suppressed
+        expect(t.transport.pushed).toHaveLength(0);
+        expect(vi.mocked(t.events.log).mock.calls.some(([, kind, msg]) => kind === "system" && String(msg).includes("scheduled outcome successful no-op"))).toBe(true);
+      } finally {
+        fs.rmSync(t.dir, { recursive: true, force: true });
+      }
+    });
+
+    it("delivers one useful message when the run declares a meaningful change", async () => {
+      const t = makeBot();
+      try {
+        await t.transport.say("remember this chat");
+        t.transport.pushed.length = 0;
+        const tools = outcomeTools(t);
+        const composed = "New post: 'Sleep and panic' — saved to the queue.";
+        (t.agents.getOrCreateSession as ReturnType<typeof vi.fn>).mockImplementation(async () => ({
+          agent: { state: { messages: [{ role: "assistant", content: [{ type: "text", text: composed }], stopReason: "stop" }] } },
+          prompt: vi.fn(async () => {
+            await tools.get("scheduled_outcome")!.execute("t", { outcome: "changed", note: "1 new post" }, undefined, undefined, {} as never);
+            (t.bot as unknown as { onSessionEvent: (tr: unknown, chatId: string, agentId: string, ev: unknown, suppress?: boolean) => void })
+              .onSessionEvent(t.transport, "42", "assistant", { type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: composed }], stopReason: "stop" }] });
+          }),
+          setModel: vi.fn(async () => {}), subscribe: vi.fn(() => () => {}), isStreaming: false,
+        }));
+        await t.bot.deliverFire(WORK_JOB, false);
+        const texts = t.transport.pushed.map((p) => p.opts.text);
+        expect(texts).toHaveLength(1);
+        expect(texts[0]).toContain("New post: 'Sleep and panic'");
+        expect(texts[0]).not.toContain("produced no model output");
+      } finally {
+        fs.rmSync(t.dir, { recursive: true, force: true });
+      }
+    });
+
+    it("surfaces an actionable failure once, from the declared note when no text is composed", async () => {
+      const t = makeBot();
+      try {
+        await t.transport.say("remember this chat");
+        t.transport.pushed.length = 0;
+        const tools = outcomeTools(t);
+        (t.agents.getOrCreateSession as ReturnType<typeof vi.fn>).mockImplementation(async () => ({
+          agent: { state: { messages: [] } },
+          prompt: vi.fn(async () => {
+            await tools.get("scheduled_outcome")!.execute("t", { outcome: "failed", note: "channel fetch returned 503" }, undefined, undefined, {} as never);
+            (t.bot as unknown as { onSessionEvent: (tr: unknown, chatId: string, agentId: string, ev: unknown, suppress?: boolean) => void })
+              .onSessionEvent(t.transport, "42", "assistant", { type: "agent_end", messages: [] });
+          }),
+          setModel: vi.fn(async () => {}), subscribe: vi.fn(() => () => {}), isStreaming: false,
+        }));
+        await t.bot.deliverFire(WORK_JOB, false);
+        const texts = t.transport.pushed.map((p) => p.opts.text);
+        expect(texts).toHaveLength(1);
+        expect(texts[0]).toBe("channel fetch returned 503");
+        // a declared outcome is not a wedged run: the "no model output" receipt must not fire
+        expect(texts[0]).not.toContain("produced no model output");
+      } finally {
+        fs.rmSync(t.dir, { recursive: true, force: true });
+      }
+    });
+
+    it("preserves the pre-existing delivery for a turn that declares nothing (no silent swallowing)", async () => {
+      const t = makeBot();
+      try {
+        await t.transport.say("remember this chat");
+        t.transport.pushed.length = 0;
+        (t.agents.getOrCreateSession as ReturnType<typeof vi.fn>).mockImplementation(async () => ({
+          agent: { state: { messages: [{ role: "assistant", content: [{ type: "text", text: "Watcher ran; no declaration recorded." }] }] } },
+          prompt: vi.fn(async () => {
+            (t.bot as unknown as { onSessionEvent: (tr: unknown, chatId: string, agentId: string, ev: unknown, suppress?: boolean) => void })
+              .onSessionEvent(t.transport, "42", "assistant", { type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "Watcher ran; no declaration recorded." }], stopReason: "stop" }] });
+          }),
+          setModel: vi.fn(async () => {}), subscribe: vi.fn(() => () => {}), isStreaming: false,
+        }));
+        await t.bot.deliverFire(WORK_JOB, false);
+        // an undeclared turn keeps the old behaviour: its text is delivered
+        expect(t.transport.pushed.map((p) => p.opts.text)).toContain("Watcher ran; no declaration recorded.");
+      } finally {
+        fs.rmSync(t.dir, { recursive: true, force: true });
+      }
+    });
+
+    it("refuses scheduled_outcome outside a scheduled turn (an ordinary chat cannot mute itself)", async () => {
+      const registry = new ScheduledOutcomeRegistry();
+      const tools = new Map<string, ToolDefinition<any, any>>();
+      const ext = scheduledOutcomePlugin({ registry, agentId: "assistant", chatKey: "mock:42" });
+      const factory = typeof ext === "function" ? ext : ext.factory;
+      factory({
+        registerTool: (tool: ToolDefinition<any, any>) => tools.set(tool.name, tool),
+        registerCommand: vi.fn(), on: vi.fn(),
+      } as unknown as ExtensionAPI);
+      const r = await tools.get("scheduled_outcome")!.execute("t", { outcome: "unchanged" }, undefined, undefined, {} as never);
+      expect((r.details as { ok?: boolean }).ok).toBe(false);
+      expect((r.content[0] as { text: string }).text).toContain("no scheduled work-item turn");
+    });
+
+    it("keeps reminders and explicit wake:notify jobs on the compose wake (no outcome tool directive)", async () => {
+      const t = makeBot();
+      try {
+        await t.transport.say("remember this chat");
+        t.promptSpy.mockClear();
+        await t.bot.deliverFire({ ...WORK_JOB, id: "sc_notify", kind: "task", wake: "notify" }, false);
+        expect(t.promptSpy.mock.calls[0][0] as string).not.toContain("scheduled_outcome");
+        expect(t.promptSpy.mock.calls[0][0] as string).toContain("Compose a short, natural message");
+      } finally {
+        fs.rmSync(t.dir, { recursive: true, force: true });
+      }
+    });
+  });
+
 
   it("heartbeat jobs tick the heartbeat engine", async () => {
     const t = makeBot();

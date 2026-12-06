@@ -76,6 +76,20 @@ describe("AgentManager host wiring", () => {
     expect(names).toContain("auto-compact");
   });
 
+  it("gives every session the host-level scheduled-outcome extension (bd pibot-lv77)", async () => {
+    // A scheduled work-item turn must be able to declare its structured outcome on ANY session,
+    // including one cached before the schedule fired — so this is host wiring, not a capability.
+    const mgr = new AgentManager(dir, { getModels: () => [] } as never, undefined, undefined, dir);
+    mgr.createAgent("alpha");
+    await mgr.discover();
+    expect(fs.readFileSync(path.join(dir, "alpha", "agent.json"), "utf8")).not.toContain("scheduled");
+
+    await mgr.getOrCreateSession("alpha", "telegram:9", { transport: "telegram", chatId: "9" }, schedulerStub);
+
+    const opts = captured.loaderOpts as { extensionFactories?: Array<{ name?: string }> };
+    expect((opts.extensionFactories ?? []).map((extension) => extension?.name)).toContain("scheduled-outcome");
+  });
+
   it("never loads the owner's global pi extensions into daemon agents", async () => {
     // A global extension registering a same-named tool (e.g. an interactive ask_user)
     // would shadow pibot's own and silently reroute questions away from the chat.
