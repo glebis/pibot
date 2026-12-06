@@ -88,6 +88,19 @@ describe("scheduled outcome registry scoping (bd pibot-lv77)", () => {
     registry.end("assistant", "telegram:42", second);
     expect(registry.activeFor("assistant", "telegram:42")).toBeUndefined();
   });
+
+  // pibot-93y3 round 3: a reminder/notify wake keeps a per-occurrence receipt, but owns no
+  // quiet-outcome contract. An observation-only scope records the terminal message yet
+  // REFUSES “unchanged” — the wake must never be allowed to mute itself.
+  it("an observation-only scope records the occurrence but refuses a quiet declaration", () => {
+    const registry = new ScheduledOutcomeRegistry();
+    const token = registry.begin("assistant", "telegram:42", { id: "sc1", kind: "reminder" }, { declarable: false });
+    expect(registry.declare("assistant", "telegram:42", { outcome: "unchanged" })).toMatchObject({ ok: false });
+    registry.noteTerminal("assistant", "telegram:42", { hasReadableText: false, hasMedia: false });
+    expect(registry.snapshot("assistant", "telegram:42")).toEqual({ hasReadableText: false, hasMedia: false });
+    registry.end("assistant", "telegram:42", token);
+    expect(registry.activeFor("assistant", "telegram:42")).toBeUndefined();
+  });
 });
 
 // pibot-93y3 finding 1 / finding 2: attempt isolation and observation from THIS occurrence only.

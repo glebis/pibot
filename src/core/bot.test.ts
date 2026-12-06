@@ -1161,6 +1161,161 @@ describe("PiBot fire delivery", () => {
     expect(t.transport.lastText()).not.toContain("produced no model output");
   });
 
+  // ── pibot-93y3 round 3: non-work (reminder/notify) wakes keep their receipt ──────
+  // f565996 moved the missed-run receipt behind the work-item branch, so a reminder or an
+  // explicit wake:"notify" that ended with no output silently produced NOTHING. The receipt
+  // must still judge THIS occurrence's terminal output, never warm prior history.
+  it("a reminder wake with an empty terminal event emits exactly one missed-run warning", async () => {
+    const t = makeBot();
+    try {
+      await t.transport.say("remember this chat");
+      t.transport.pushed.length = 0;
+      // warm prior assistant history — a receipt reading the session would be fooled by it
+      const session = (await (t.agents.getOrCreateSession as unknown as () => Promise<unknown>)()) as {
+        agent: { state: { messages: unknown[] } };
+      };
+      session.agent.state.messages = [{ role: "assistant", content: [{ type: "text", text: "an earlier answer" }] }];
+      t.promptSpy.mockImplementation(async () => {
+        // genuine fresh terminal event with no assistant output this time
+        t.emitSessionEvent({ type: "agent_end", messages: [] });
+      });
+      await t.bot.deliverFire(
+        {
+          id: "sc_rem", agentId: "assistant", chat: { transport: "mock", chatId: "42" },
+          title: "water the plants", kind: "reminder", dueAt: Date.now(), wake: "normal",
+          delivery: "agent", status: "pending", createdAt: 0, firedCount: 1,
+        },
+        false
+      );
+      const warnings = t.transport.pushed.filter((p) => p.opts.text?.includes("produced no model output"));
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0].opts.text).toContain("water the plants");
+      expect(t.transport.pushed.map((p) => p.opts.text)).not.toContain("an earlier answer");
+    } finally {
+      fs.rmSync(t.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a wake:notify task with an empty terminal event emits exactly one missed-run warning", async () => {
+    const t = makeBot();
+    try {
+      await t.transport.say("remember this chat");
+      t.transport.pushed.length = 0;
+      const session = (await (t.agents.getOrCreateSession as unknown as () => Promise<unknown>)()) as {
+        agent: { state: { messages: unknown[] } };
+      };
+      session.agent.state.messages = [{ role: "assistant", content: [{ type: "text", text: "yesterday's scorecard" }] }];
+      t.promptSpy.mockImplementation(async () => {
+        t.emitSessionEvent({ type: "agent_end", messages: [] });
+      });
+      await t.bot.deliverFire(
+        {
+          id: "sc_score", agentId: "assistant", chat: { transport: "mock", chatId: "42" },
+          title: "scorecard", detail: "proactive scorecard stats", kind: "task", dueAt: Date.now(), wake: "notify",
+          delivery: "agent", status: "pending", createdAt: 0, firedCount: 1,
+        },
+        false
+      );
+      const warnings = t.transport.pushed.filter((p) => p.opts.text?.includes("produced no model output"));
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0].opts.text).toContain("scorecard");
+      expect(t.transport.pushed.map((p) => p.opts.text)).not.toContain("yesterday's scorecard");
+    } finally {
+      fs.rmSync(t.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a reminder wake with a real current reply emits once with no extra warning", async () => {
+    const t = makeBot();
+    try {
+      await t.transport.say("remember this chat");
+      t.transport.pushed.length = 0;
+      const session = (await (t.agents.getOrCreateSession as unknown as () => Promise<unknown>)()) as {
+        agent: { state: { messages: unknown[] } };
+      };
+      session.agent.state.messages = [{ role: "assistant", content: [{ type: "text", text: "an earlier answer" }] }];
+      const reply = "It's 3pm — time for the stretch.";
+      t.promptSpy.mockImplementation(async () => {
+        t.emitSessionEvent({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: reply }], stopReason: "stop" }] });
+      });
+      await t.bot.deliverFire(
+        {
+          id: "sc_stretch", agentId: "assistant", chat: { transport: "mock", chatId: "42" },
+          title: "stretch", kind: "reminder", dueAt: Date.now(), wake: "normal",
+          delivery: "agent", status: "pending", createdAt: 0, firedCount: 1,
+        },
+        false
+      );
+      const texts = t.transport.pushed.map((p) => p.opts.text);
+      expect(texts).toEqual([reply]);
+      expect(texts.some((x) => x?.includes("produced no model output"))).toBe(false);
+    } finally {
+      fs.rmSync(t.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("an owner turn queued nearby cannot change a non-work wake's receipt", async () => {
+    const t = makeBot();
+    try {
+      await t.transport.say("remember this chat");
+      t.transport.pushed.length = 0;
+      let releaseOwner!: () => void;
+      const ownerHeld = new Promise<void>((resolve) => { releaseOwner = resolve; });
+      let promptN = 0;
+      t.promptSpy.mockImplementation(async () => {
+        promptN += 1;
+        if (promptN === 1) {
+          // an ordinary owner turn runs and replies while the reminder fire is queued
+          await ownerHeld;
+          t.emitSessionEvent({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "owner reply" }], stopReason: "stop" }] });
+          return;
+        }
+        // the reminder turn: empty terminal event
+        t.emitSessionEvent({ type: "agent_end", messages: [] });
+      });
+      const ownerTurn = t.bot.promptAgent(t.transport, "42", "assistant", "ordinary question");
+      const fire = t.bot.deliverFire(
+        {
+          id: "sc_rem2", agentId: "assistant", chat: { transport: "mock", chatId: "42" },
+          title: "take a breath", kind: "reminder", dueAt: Date.now(), wake: "normal",
+          delivery: "agent", status: "pending", createdAt: 0, firedCount: 1,
+        },
+        false
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      releaseOwner();
+      await Promise.all([ownerTurn, fire]);
+      // the owner's reply lands; the queued reminder still gets exactly its own warning
+      const texts = t.transport.pushed.map((p) => p.opts.text);
+      expect(texts).toContain("owner reply");
+      expect(texts.filter((x) => x?.includes("produced no model output"))).toHaveLength(1);
+    } finally {
+      fs.rmSync(t.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a thrown provider failure on a non-work wake gains no duplicate or misleading notice", async () => {
+    const t = makeBot();
+    try {
+      await t.transport.say("remember this chat");
+      t.transport.pushed.length = 0;
+      // the single-model chain fails: turnWithCascade throws "no permitted model available"
+      t.promptSpy.mockRejectedValue(new Error("429 rate limited"));
+      await expect(t.bot.deliverFire(
+        {
+          id: "sc_throw", agentId: "assistant", chat: { transport: "mock", chatId: "42" },
+          title: "stretch", kind: "reminder", dueAt: Date.now(), wake: "normal",
+          delivery: "agent", status: "pending", createdAt: 0, firedCount: 1,
+        },
+        false
+      )).rejects.toThrow();
+      // no fabricated "produced no model output" warning on top of the provider failure
+      expect(t.transport.pushed).toHaveLength(0);
+    } finally {
+      fs.rmSync(t.dir, { recursive: true, force: true });
+    }
+  });
+
   it("rejects an unresolved synthetic schedule without delivering anywhere", async () => {
     const t = makeBot();
     await expect(t.bot.deliverFire({

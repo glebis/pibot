@@ -54,6 +54,13 @@ interface ActiveScheduledTurn {
   token: number;
   jobId: string;
   kind: string;
+  /**
+   * Whether this wake owns the structured quiet-outcome contract. Only executable
+   * task/subject work items do; a reminder/notify wake opens an OBSERVATION-ONLY scope so
+   * its missed-run receipt still judges this occurrence without granting it the authority
+   * to declare a successful no-op.
+   */
+  declarable: boolean;
   /** monotonic model-attempt counter; a declaration belongs to exactly one attempt */
   attempt: number;
   declaration?: AttemptDeclaration;
@@ -73,10 +80,21 @@ export class ScheduledOutcomeRegistry {
   private active = new Map<string, ActiveScheduledTurn>();
   private nextToken = 0;
 
-  /** Mark the start of one scheduled work-item occurrence; returns its token. */
-  begin(agentId: string, chatKey: string, job: { id: string; kind: string }): number {
+  /**
+   * Mark the start of one scheduled occurrence; returns its token. `declarable` opens the
+   * structured quiet-outcome contract (executable task/subject work items only). A
+   * reminder/notify wake opens an OBSERVATION-ONLY scope: its terminal output is still judged
+   * for the missed-run receipt, but it can never declare a successful no-op.
+   */
+  begin(agentId: string, chatKey: string, job: { id: string; kind: string }, opts: { declarable?: boolean } = {}): number {
     const token = ++this.nextToken;
-    this.active.set(turnKey(agentId, chatKey), { jobId: job.id, kind: job.kind, token, attempt: 0 });
+    this.active.set(turnKey(agentId, chatKey), {
+      jobId: job.id,
+      kind: job.kind,
+      token,
+      declarable: opts.declarable !== false,
+      attempt: 0,
+    });
     return token;
   }
 
@@ -109,12 +127,12 @@ export class ScheduledOutcomeRegistry {
 
   /**
    * Record one structured outcome for the live turn's current attempt. Refused outside a
-   * scheduled turn so an ordinary chat can never accidentally satisfy a watcher's quiet
-   * contract.
+   * declarable scheduled work-item turn — an ordinary chat, or an observation-only
+   * reminder/notify wake, can never accidentally satisfy a watcher's quiet contract.
    */
   declare(agentId: string, chatKey: string, declaration: ScheduledOutcomeDeclaration): { ok: true } | { ok: false; reason: string } {
     const ctx = this.active.get(turnKey(agentId, chatKey));
-    if (!ctx) return { ok: false, reason: "no scheduled work-item turn is running for this chat" };
+    if (!ctx || !ctx.declarable) return { ok: false, reason: "no scheduled work-item turn is running for this chat" };
     ctx.declaration = { ...declaration, attempt: ctx.attempt };
     return { ok: true };
   }

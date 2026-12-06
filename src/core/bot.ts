@@ -3880,7 +3880,15 @@ export class PiBot implements HeartbeatHost {
             const observation = await this.promptScheduledTurn(t, chatId, job.agentId, prompt, { id: job.id, kind: job.kind });
             await this.scheduledTurnReceipt(t, chatId, job, observation);
           } else {
-            await this.promptAgent(t, chatId, job.agentId, prompt);
+            // Reminders / explicit wake:"notify" keep the compose-a-message wake and own no
+            // quiet-outcome contract. They still open an OBSERVATION-ONLY scope inside the
+            // same canonical lane so a wedged/empty non-work wake gets its per-occurrence
+            // missed-run receipt (bd pibot-93y3 round 3) — judged from THIS turn's terminal
+            // message, never from older session history — without granting it the authority
+            // to declare a successful no-op. Cleanup after the previous fix had dropped the
+            // receipt entirely for these wakes.
+            const observation = await this.promptScheduledTurn(t, chatId, job.agentId, prompt, { id: job.id, kind: job.kind }, { declarable: false });
+            await this.scheduledTurnReceipt(t, chatId, job, observation);
           }
           return;
         }
@@ -3912,12 +3920,15 @@ export class PiBot implements HeartbeatHost {
   }
 
   /**
-   * Run one scheduled work-item occurrence with its structured-outcome scope open, INSIDE the
+   * Run one scheduled occurrence with its outcome/observation scope open, INSIDE the
    * canonical serialized lane for this agent+chat (pibot-93y3 finding 1). The scope is opened
-   * after the lane is held, so an ordinary owner prompt or a second queued watcher can never
+   * after the lane is held, so an ordinary owner prompt or a second queued occurrence can never
    * see or overwrite it. Each model attempt gets a fresh attempt boundary (a failed attempt's
    * declaration must not mute the retry), and a throw still clears the scope. Returns the
    * terminal observation for THIS occurrence so the caller can decide the missed-run receipt.
+   *
+   * `declarable: false` opens an observation-only scope for a non-work wake (reminder/notify):
+   * its terminal output is judged for the receipt, but it cannot declare a quiet outcome.
    */
   private async promptScheduledTurn(
     t: Transport,
@@ -3925,6 +3936,7 @@ export class PiBot implements HeartbeatHost {
     agentId: string,
     text: string,
     job: { id: string; kind: string },
+    opts: { declarable?: boolean } = {},
   ): Promise<ScheduledTurnObservation | undefined> {
     const registry = this.scheduledOutcomeRegistry();
     const ck = this.chatKey(t, chatId);
@@ -3933,7 +3945,7 @@ export class PiBot implements HeartbeatHost {
         await this.promptAgentUnlocked(t, chatId, agentId, text);
         return undefined;
       }
-      const token = registry.begin(agentId, ck, job);
+      const token = registry.begin(agentId, ck, job, opts);
       try {
         await this.promptAgentUnlocked(t, chatId, agentId, text, { scheduledAttempt: () => registry.beginAttempt(agentId, ck) });
         return registry.snapshot(agentId, ck);

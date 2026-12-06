@@ -196,3 +196,44 @@ $ git diff --check           # exit 0 (no whitespace errors)
 
 Activation: NOT performed. Live verification: NOT performed (requires a separately authorised
 natural occurrence/canary). These tests do not prove natural draft-review adoption.
+
+## Round 3 (pibot-93y3 review) — non-work wakes lost their missed-run receipt (pibot-lv77)
+
+The three scheduler findings above passed independent verification at `f565996`; draft-review
+routing was left untouched. This round fixes ONE remaining regression with two executable
+reproductions.
+
+- **Defect.** At `f565996` `deliverFire` called `scheduledTurnReceipt` only on the `workItem`
+  branch; the `else` branch (reminder / explicit `wake:"notify"`) called `promptAgent` and
+  returned. Before `f565996` (`ffe722d`) the receipt ran after ALL agent-delivered wakes. So a
+  reminder or `wake:"notify"` turn that ended with no assistant output silently produced NOTHING —
+  no message, no warning — even though the owner should be told the wake ran idle.
+- **Reproduced (red at `f565996`).** A genuine fresh `agent_end` with no assistant output on a
+  `delivery:"agent", kind:"task", wake:"notify"` job and on a `delivery:"agent",
+  kind:"reminder", wake:"normal"` job each produced zero pushes; expected exactly one missing-output
+  warning. The same happens with warm prior assistant history present, proving the receipt must
+  judge THIS occurrence, not the session transcript.
+- **Fix (narrow).** The non-work branch now runs through the same canonical serialized lane
+  (`promptScheduledTurn`) with a NEW observation-only scope (`begin(..., { declarable: false })`)
+  and then calls `scheduledTurnReceipt`. The scope records the terminal message so the receipt
+  judges this occurrence, but `declare()` refuses a quiet outcome for a non-declarable scope, so a
+  reminder/notify wake can never mute itself. Work-item scope, attempt reset, canonical
+  serialization, delegation isolation, current-turn actionable fallback and note+media delivery are
+  unchanged. No prose classifier, no deadlock/nested lane, no session-global history as evidence.
+- **Non-regression guards (green both ways).** A reminder wake with a real current reply emits once
+  with no extra warning; a thrown provider failure does not add a fabricated "produced no model
+  output" notice; a successful work-item unchanged run still emits zero owner messages and a
+  declared change/failure still surfaces once (existing fixtures). The queued-owner fixture is red
+  on `f565996` (the reminder's warning is missing) and green after.
+
+Verification for this round:
+
+```
+$ npx vitest run src/core/scheduled-outcome.test.ts src/core/bot.test.ts  # 2 files, 291 tests passed
+$ npm run typecheck          # exit 0 (tsc --noEmit)
+$ git diff --check           # exit 0 (no whitespace errors)
+$ npm test                   # 177 files, 3879 tests passed
+```
+
+Activation: NOT performed. Live verification: NOT performed (requires a separately authorised
+natural occurrence/canary). These tests do not prove natural draft-review adoption.
