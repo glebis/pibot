@@ -84,6 +84,7 @@ export function draftReviewPlugin(deps: DraftReviewPluginDeps): InlineExtension 
         label: "Draft review",
         description: [
           `Ask the owner to review ONE exact draft and decide whether to proceed with an explicit action (publish, send, post).`,
+          `Use this — not a generic ask_user question — for any request for a verdict on one specific draft or whether to publish it, even when the message is terse such as "…verdict?" or "publish post107?".`,
           `Always pass the COMPLETE readable draft text as "body" — that exact text is what the owner reads and approves. A "reference" is supplementary provenance only (an http(s) url the owner can open); a local file path, a chat message id, a raw message number, or an API receipt is NOT a readable review copy and is refused before any verdict is asked.`,
           `The drafted text must fit one readable message; shorten it rather than relying on a reference to carry the rest.`,
           `The action ("publish to the channel") is REQUIRED. Approval is granted ONLY when the owner taps "${DRAFT_APPROVE_OPTION}"; a typed reply (even a yes-like word or a number), a timeout, or a free-text reply is feedback, never consent.`,

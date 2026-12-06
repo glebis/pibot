@@ -89,6 +89,11 @@ describe("capability registry", () => {
     expect(definition?.prompt).toContain("not consent");
     expect(definition?.prompt).toContain("corrected:true");
     expect(definition?.prompt).toContain("typed reply");
+    // bd pibot-cida: selection steering — a verdict/publish request on ONE draft must go through
+    // draft_review, not a generic ask_user, while ordinary topic/option questions stay on ask_user.
+    expect(definition?.prompt).toContain("NOT ask_user");
+    expect(definition?.prompt).toContain("verdict");
+    expect(definition?.prompt).toContain("Ordinary topic or option questions still use ask_user");
     expect(resolveCapabilities(baseContext, [definition!]).ids).toEqual([]); // opt-in only
     // no ask hook => unavailable
     expect(resolveCapabilities(baseContext, [definition!], ["draft-review"]).ids).toEqual([]);

@@ -308,6 +308,7 @@ export const CAPABILITY_REGISTRY: readonly CapabilityDefinition[] = [
   {
     id: "draft-review", defaultEnabled: false, tools: ["draft_review"],
     prompt: [
+      "Use draft_review — NOT ask_user and NOT a plain-text question — whenever the owner asks for a verdict on one specific draft, or whether to publish / send / post it. That is the same intent even when the message is short (e.g. \"…— вердикт?\" or \"publish post107?\"): present the draft through draft_review with its complete current body and let the buttons carry the verdict. Ordinary topic or option questions still use ask_user.",
       "draft_review asks the owner to approve ONE exact draft before an explicit action (publish, send, post).",
       "Always pass the COMPLETE draft text as `body` — that exact text is what the owner reads and approves. A reference is supplementary provenance only (an http(s) URL the owner can open); a local file path, a chat message id, a raw message number, or an API receipt is NOT a readable review copy and is refused before any verdict is asked. The text must fit one readable message — shorten it rather than hiding the rest behind a reference.",
       "Approval counts ONLY when the owner taps the exact approving option; a typed reply (even a yes-like word or a number), a timeout, or a free-text reply is feedback, not consent.",

@@ -8,6 +8,7 @@ import { QuestionStore } from "../core/question-store.js";
 import { QuestionBus, type QuestionAnswer, type QuestionSpec } from "../core/questions.js";
 import type { ChatRef } from "../core/types.js";
 import { draftReviewPlugin } from "./draft-review-plugin.js";
+import { questionPlugin } from "./question-plugin.js";
 
 type Tool = ToolDefinition<any, any>;
 const CHAT: ChatRef = { transport: "telegram", chatId: "777" };
@@ -79,6 +80,15 @@ describe("draft_review capability", () => {
     const withAsk = resolveCapabilities({ agent: { id: "a", dir: "/tmp/a", manifest: { name: "a" } }, workspace: "/tmp", vaultDir: "/tmp", scheduler: {}, chat: CHAT, ask: vi.fn() } as unknown as CapabilityContext, CAPABILITY_REGISTRY, ["draft-review"]);
     expect(withAsk.ids).toEqual(["draft-review"]);
     expect(withAsk.tools).toContain("draft_review");
+  });
+
+  it("steers a one-draft verdict/publish request to draft_review rather than a generic question (bd pibot-cida)", () => {
+    const tool = toolOf(pluginFor(makeBus(file).bus));
+    // The registered tool description is what the model reads when choosing; it must name the
+    // natural one-draft verdict/publish case and forbid substituting a generic question.
+    expect(tool.description).toContain("not a generic ask_user question");
+    expect(tool.description).toContain("verdict");
+    expect(tool.description).toContain("publish post107");
   });
 
   it("fails honestly before asking a verdict when there is no readable draft", async () => {
@@ -300,5 +310,27 @@ describe("draft_review capability", () => {
     await run(toolOf(making(CHAT, "other")), { action: "publish", body: "same" });
     expect(seen).toHaveLength(3);
     expect(new Set(seen).size).toBe(3); // different chat or agent => different lifecycle
+  });
+
+  it("keeps an ordinary ask_user topic selection on the generic route (no publication-word stealing)", async () => {
+    // bd pibot-cida: "JMIR паническая атака — в драфт?" was a valid topic-selection question and must
+    // remain ordinary. The draft-review contract is a SEPARATE tool; nothing here intercepts or
+    // reclassifies arbitrary text. Prove the question route still serves a plain multi-option ask.
+    const asked: QuestionSpec[] = [];
+    const questionTool = (() => {
+      const tools = new Map<string, Tool>();
+      const ext = questionPlugin({ chat: CHAT, ask: async (spec) => { asked.push(spec); return { choice: "В драфт", index: 0, via: "button" }; } });
+      factoryOf(ext)({ registerTool: (t: Tool) => tools.set(t.name, t), registerCommand: vi.fn(), on: vi.fn() } as unknown as ExtensionAPI);
+      return tools.get("ask_user")!;
+    })();
+    const topic = await questionTool.execute("t", { question: "JMIR паническая атака — в драфт?", options: ["В драфт", "Позже", "Не надо"] }, undefined, undefined, {} as never);
+    expect(asked).toHaveLength(1);
+    // An ordinary topic question keeps generic semantics: no approval kind, no draft key, no
+    // typed-reply suppression — so a normal answer is accepted exactly as before.
+    expect(asked[0]).toMatchObject({ text: "JMIR паническая атака — в драфт?", kind: "question" });
+    expect(asked[0].approveOption).toBeUndefined();
+    expect(asked[0].questionKey).toBeUndefined();
+    expect(asked[0].textOptionMatch).not.toBe(false);
+    expect(textOf(topic)).toContain("В драфт");
   });
 });
