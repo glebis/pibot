@@ -3,7 +3,7 @@ import { Type } from "typebox";
 import type { Scheduler } from "../core/scheduler.js";
 import { isRoutableChat } from "../core/scheduler.js";
 import type { ChatRef } from "../core/types.js";
-import { fmtWhen, nextQuietEnd, parseDuration, parseWhen, uid } from "../core/util.js";
+import { fmtAbsolute, fmtRecurrence, fmtWhen, nextQuietEnd, parseDuration, parseWhen, uid } from "../core/util.js";
 
 export interface SchedulerPluginDeps {
   scheduler: Scheduler;
@@ -13,6 +13,10 @@ export interface SchedulerPluginDeps {
   /** the agent's quiet hours — night snoozes are capped at the wake time */
   getQuietHours?: () => { from: string; to: string } | undefined;
 }
+
+/** Appended to schedule_list (bd pibot-cida): scan, review, approval and publication stay distinct. */
+export const SCHEDULE_NOT_APPROVAL_NOTE =
+  "Note: a scheduled item is only a wake/delivery time. No schedule records owner approval, so none of these is an approved publication slot.";
 
 const KINDS = `one of: reminder (ping me), task (something I must do), note (capture this later), subject (recurring topic to think about), custom`;
 
@@ -105,7 +109,7 @@ export function schedulerPlugin(deps: SchedulerPluginDeps): InlineExtension {
                 ...(digest ? { digest } : {}),
                 cardPending: !jobIsInternal(kind),
               });
-              const when = fmtWhen(job.dueAt) + (job.repeat ? " ↻" : "");
+              const when = `${fmtWhen(job.dueAt)}${job.repeat ? " ↻" : ""} [${fmtAbsolute(job.dueAt, job.digest?.timeZone)}; ${fmtRecurrence(job.repeat)}]`;
               text = `Scheduled ✅ "${job.title}" fires ${when} (id ${job.id})${wake === "important" ? ", pierces snooze" : wake === "notify" ? ", notify-only" : ""}`;
               details = { scheduleId: job.id, dueAt: job.dueAt };
             } catch (error) {
@@ -225,8 +229,13 @@ export function schedulerPlugin(deps: SchedulerPluginDeps): InlineExtension {
             const trace = j.lastRunId
               ? ` — last run ${j.lastRunId}${j.lastAttemptAt ? ` ${fmtWhen(j.lastAttemptAt)}` : ""}${j.lastReceipt?.messageId !== undefined ? `, msg ${j.lastReceipt.messageId}` : ""}${j.lastReceipt?.evidence ? ` (${j.lastReceipt.evidence})` : ""}`
               : "";
-            return `- [${j.id}]${j.status === "paused" ? " PAUSED" : ""} ${j.title} — ${fmtWhen(j.dueAt)}${j.repeat ? " ↻" : ""}${j.wake === "important" ? " (!)" : ""}${j.detail ? ` — ${j.detail}` : ""}${j.status === "paused" && j.lastDeliveryError ? ` — last error: ${j.lastDeliveryError}` : ""}${trace}`;
+            // Canonical absolute time and stored recurrence (bd pibot-cida): never leave the
+            // weekday or "biweekly" to be inferred from a relative time or from prose.
+            return `- [${j.id}]${j.status === "paused" ? " PAUSED" : ""} ${j.title} — ${fmtWhen(j.dueAt)}${j.repeat ? " ↻" : ""} [${fmtAbsolute(j.dueAt, j.digest?.timeZone)}; ${fmtRecurrence(j.repeat)}]${j.wake === "important" ? " (!)" : ""}${j.detail ? ` — ${j.detail}` : ""}${j.status === "paused" && j.lastDeliveryError ? ` — last error: ${j.lastDeliveryError}` : ""}${trace}`;
           });
+          // A schedule records WHEN the agent wakes or a ping is sent. No schedule field
+          // carries owner approval, so a listed item is never an approved publication slot.
+          lines.push(SCHEDULE_NOT_APPROVAL_NOTE);
           return { content: [{ type: "text", text: lines.join("\n") }], details: {} };
         },
       });

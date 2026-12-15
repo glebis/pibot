@@ -282,6 +282,41 @@ export function fmtWhen(ms: number, now = Date.now()): string {
   })} at ${time}`;
 }
 
+/**
+ * Canonical absolute time: `Wed 2026-12-16 10:00 Europe/Berlin` (weekday, ISO date,
+ * 24 h time, IANA zone). The weekday is computed here, in the named zone, so a reader
+ * never has to derive it from a relative "in 22h" (bd pibot-cida: a Wednesday 10:00
+ * item was reported as a Tuesday slot). An invalid zone falls back to the host zone.
+ */
+export function fmtAbsolute(ms: number, timeZone?: string): string {
+  const hostZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  for (const zone of [timeZone, hostZone, "UTC"]) {
+    if (!zone) continue;
+    let parts: Intl.DateTimeFormatPart[];
+    try {
+      parts = new Intl.DateTimeFormat("en-GB", {
+        timeZone: zone, weekday: "short", year: "numeric", month: "2-digit", day: "2-digit",
+        hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+      }).formatToParts(new Date(ms));
+    } catch {
+      continue; // unknown IANA zone
+    }
+    const get = (type: Intl.DateTimeFormatPartTypes) => parts.find((p) => p.type === type)?.value ?? "";
+    return `${get("weekday")} ${get("year")}-${get("month")}-${get("day")} ${get("hour")}:${get("minute")} ${zone}`;
+  }
+  return new Date(ms).toISOString();
+}
+
+/** Recurrence exactly as stored: a job without `repeat` is a one-shot, whatever its prose says. */
+export function fmtRecurrence(repeat: { everyMs?: number; dailyAt?: string; weekdays?: number[] } | undefined): string {
+  if (!repeat || (repeat.everyMs === undefined && repeat.dailyAt === undefined && !repeat.weekdays?.length)) return "one-shot";
+  const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  if (repeat.weekdays?.length) return `repeats weekly ${repeat.weekdays.map((d) => days[d] ?? String(d)).join("/")}${repeat.dailyAt ? ` at ${repeat.dailyAt}` : ""}`;
+  if (repeat.dailyAt) return `repeats daily at ${repeat.dailyAt}`;
+  const mins = Math.round((repeat.everyMs ?? 0) / 60_000);
+  return mins % 1440 === 0 ? `repeats every ${mins / 1440}d` : mins % 60 === 0 ? `repeats every ${mins / 60}h` : `repeats every ${mins} min`;
+}
+
 /** Next occurrence of a daily HH:MM time (for daily jobs) */
 export function nextDailyAt(hhmm: string, now = Date.now()): number {
   const [h, m] = hhmm.split(":").map(Number);

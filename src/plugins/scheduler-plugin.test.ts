@@ -74,6 +74,60 @@ describe("scheduler plugin", () => {
     expect(listed).toContain("(ack)");
   });
 
+  // bd pibot-cida: a one-shot research scan due Wed 16 Dec 2026 10:00 Europe/Berlin was
+  // reported as a Tuesday "publication slot". Synthetic fixture only — no live store.
+  describe("scan-only item reporting (pibot-cida)", () => {
+    const SCAN_DUE = Date.parse("2026-12-16T09:00:00.000Z"); // 10:00 CET
+
+    function scanOnlyJob() {
+      const job = scheduler.create({
+        agentId: "a1", chat: { transport: "test", chatId: "c1" }, title: "Research scan",
+        detail: "biweekly RESEARCH SCAN — deliver for review; publish only after the owner says «публикуй»",
+        kind: "task", dueAt: Date.now() + 3600_000, wake: "normal", delivery: "agent",
+        digest: { timeZone: "Europe/Berlin", authorization: "scheduled" },
+      });
+      job.dueAt = SCAN_DUE; // fixed absolute fixture, independent of the test clock
+      return job;
+    }
+
+    it("lists the canonical absolute weekday, date, 24 h time and zone", async () => {
+      const { tools } = pluginFor();
+      scanOnlyJob();
+      const listed = (await tools.get("schedule_list")!.execute("l1", {})).content[0].text as string;
+      expect(listed).toContain("Wed 2026-12-16 10:00 Europe/Berlin");
+      expect(listed).not.toMatch(/\bTue\b/);
+    });
+
+    it("reports recurrence from the stored repeat, not from prose that says biweekly", async () => {
+      const { tools } = pluginFor();
+      const job = scanOnlyJob();
+      const listed = (await tools.get("schedule_list")!.execute("l1", {})).content[0].text as string;
+      expect(job.repeat).toBeUndefined();
+      expect(listed).toContain("one-shot");
+      expect(listed).not.toContain("↻");
+    });
+
+    it("never presents a scan-only item as an approved publication slot", async () => {
+      const { tools } = pluginFor();
+      const job = scanOnlyJob();
+      const listed = (await tools.get("schedule_list")!.execute("l1", {})).content[0].text as string;
+      expect(listed).toContain("No schedule records owner approval");
+      expect(listed.split("\n").filter((l) => l.startsWith("- [")).join("\n")).not.toMatch(/approved|published/i);
+      // listing is read-only: nothing about the stored job changed
+      expect(job).toMatchObject({ status: "pending", dueAt: SCAN_DUE, kind: "task", delivery: "agent" });
+      expect(job.repeat).toBeUndefined();
+    });
+
+    it("keeps explicit recurrence visible and unchanged", async () => {
+      const { tools } = pluginFor();
+      const res = await tools.get("schedule_create")!.execute("t1", { title: "standup", when: "daily at 08:00", kind: "reminder" });
+      expect(res.content[0].text).toContain("repeats daily at 08:00");
+      const job = scheduler.list("a1").find((j) => j.title === "standup")!;
+      expect(job.repeat).toEqual({ dailyAt: "08:00" });
+      expect(res.content[0].text).toMatch(/\[(Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{4}-\d{2}-\d{2} 08:00 /);
+    });
+  });
+
   it("schedule_create accepts wake:'notify' for awareness-only task wakes", async () => {
     const { tools } = pluginFor();
     const res = await tools.get("schedule_create")!.execute("t1", {

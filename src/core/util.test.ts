@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { enforceOwnerOnlyRuntimeState, fmtWhen, hardenRuntimeDataDir, inQuietHours, nextRepeatAt, parseDuration, parseWhen, writeJsonAtomic } from "./util.js";
+import { enforceOwnerOnlyRuntimeState, fmtAbsolute, fmtRecurrence, fmtWhen, hardenRuntimeDataDir, inQuietHours, nextRepeatAt, parseDuration, parseWhen, writeJsonAtomic } from "./util.js";
 
 const tempDirs: string[] = [];
 
@@ -223,5 +223,27 @@ describe("enforceOwnerOnlyRuntimeState", () => {
 
   it("tolerates missing dirs and empty entries", () => {
     expect(() => enforceOwnerOnlyRuntimeState([path.join(tempDir(), "nope"), ""])).not.toThrow();
+  });
+});
+
+describe("fmtAbsolute / fmtRecurrence (bd pibot-cida)", () => {
+  it("renders weekday, ISO date, 24 h time and zone in the named zone", () => {
+    expect(fmtAbsolute(Date.parse("2026-12-16T09:00:00.000Z"), "Europe/Berlin")).toBe("Wed 2026-12-16 10:00 Europe/Berlin");
+    // across midnight the weekday follows the zone, not UTC
+    expect(fmtAbsolute(Date.parse("2026-12-15T23:30:00.000Z"), "Europe/Berlin")).toBe("Wed 2026-12-16 00:30 Europe/Berlin");
+    expect(fmtAbsolute(Date.parse("2026-07-01T12:00:00.000Z"), "Europe/Berlin")).toBe("Wed 2026-07-01 14:00 Europe/Berlin");
+  });
+
+  it("falls back to a valid zone instead of throwing on an unknown one", () => {
+    expect(fmtAbsolute(Date.parse("2026-12-16T09:00:00.000Z"), "Not/AZone")).toMatch(/^\w{3} \d{4}-\d{2}-\d{2} \d{2}:\d{2} \S+$/);
+  });
+
+  it("describes stored recurrence only", () => {
+    expect(fmtRecurrence(undefined)).toBe("one-shot");
+    expect(fmtRecurrence({})).toBe("one-shot");
+    expect(fmtRecurrence({ dailyAt: "08:00" })).toBe("repeats daily at 08:00");
+    expect(fmtRecurrence({ weekdays: [3], dailyAt: "10:00" })).toBe("repeats weekly Wed at 10:00");
+    expect(fmtRecurrence({ everyMs: 14 * 86400e3 })).toBe("repeats every 14d");
+    expect(fmtRecurrence({ everyMs: 2 * 3600e3 })).toBe("repeats every 2h");
   });
 });
