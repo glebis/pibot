@@ -520,6 +520,116 @@ describe("pressure episodes", () => {
     h.guard.dispose();
   });
 
+  // bd pibot-78qw: the 13 Dec receipt read 0.8 GB before cleanup, 11 GB after, and a
+  // recovery of 5.8 GB "lowest 10 GB" — the episode minimum ignored the pre-cleanup probe.
+  describe("episode minimum accounting (pibot-78qw)", () => {
+    const readState = (dir: string) => JSON.parse(fs.readFileSync(path.join(dir, "disk-guard.json"), "utf8"));
+
+    it("keeps the pre-cleanup probe as the episode low and reports it on recovery", async () => {
+      const t = Date.parse("2026-12-13T08:00:00.000Z");
+      const samples = [0.8 * GIB, 11 * GIB];
+      let free = 5.8 * GIB;
+      const h = makeHarness({ withScript: true, cooldownMs: 0, statfsFree: () => samples.shift() ?? free, now: () => t });
+      await h.guard.respondToDiskPressure("low-water");
+      expect(h.calls).toHaveLength(1);
+      expect(readState(h.dataDir).episode.lowestFreeBytes).toBe(0.8 * GIB);
+      expect(h.notifies).toHaveLength(1); // admission/notice semantics unchanged
+
+      free = 5.8 * GIB;
+      h.guard.checkLowWater();
+      expect(h.notifies).toHaveLength(2);
+      expect(h.notifies[1]).toContain("Disk recovered");
+      expect(h.notifies[1]).toContain("lowest 819 MB");
+      expect(readState(h.dataDir).episode.lowestFreeBytes).toBeLessThanOrEqual(0.8 * GIB);
+      h.guard.dispose();
+    });
+
+    it("lets a recovery sample lower than every earlier sample update the episode low", async () => {
+      const t = Date.parse("2026-12-13T08:00:00.000Z");
+      const samples = [14 * GIB, 13.5 * GIB];
+      let free = 0;
+      const h = makeHarness({ withScript: true, cooldownMs: 0, statfsFree: () => samples.shift() ?? free, now: () => t });
+      // ENOSPC can be reported while the probe reads healthy; the run still opens an episode
+      await h.guard.respondToDiskPressure("error-hook");
+      expect(readState(h.dataDir).episode.lowestFreeBytes).toBe(13.5 * GIB);
+
+      free = 7.2 * GIB;
+      h.guard.checkLowWater();
+      expect(h.notifies.at(-1)).toContain("Disk recovered");
+      expect(h.notifies.at(-1)).toContain("lowest 7.2 GB");
+      expect(readState(h.dataDir).episode.lowestFreeBytes).toBe(7.2 * GIB);
+      h.guard.dispose();
+    });
+
+    it("folds a recovery sample into a persisted unknown (null) low", async () => {
+      const t = Date.parse("2026-12-13T08:00:00.000Z");
+      const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "disk-guard-test-"));
+      cleanupDirs.push(dataDir);
+      fs.writeFileSync(
+        path.join(dataDir, "disk-guard.json"),
+        JSON.stringify({ runs: [], episode: { startedAt: new Date(t).toISOString(), lowestFreeBytes: null, worstSeverity: "pressure" } }),
+      );
+      const h = makeHarness({ dataDir, withScript: true, statfsFree: () => 6 * GIB, now: () => t + 60_000 });
+      h.guard.checkLowWater();
+      expect(h.notifies).toHaveLength(1);
+      expect(h.notifies[0]).toContain("lowest 6.0 GB");
+      expect(readState(dataDir).episode.lowestFreeBytes).toBe(6 * GIB);
+      h.guard.dispose();
+    });
+
+    it("folds both probes on a continuing episode and on a failed run", async () => {
+      let t = Date.parse("2026-12-13T08:00:00.000Z");
+      const samples = [1.6 * GIB, 13.5 * GIB, 0.9 * GIB, 12 * GIB];
+      const h = makeHarness({
+        withScript: true,
+        cooldownMs: 0,
+        statfsFree: () => samples.shift() ?? 12 * GIB,
+        now: () => t,
+        execute: async () => (samples.length === 2 ? { code: 0, stdout: scriptResult(), stderr: "" } : { code: 2, stdout: "", stderr: "boom" }),
+      });
+      await h.guard.respondToDiskPressure("low-water");
+      expect(readState(h.dataDir).episode.lowestFreeBytes).toBe(1.6 * GIB);
+      t += 60_000;
+      const second = await h.guard.respondToDiskPressure("low-water");
+      expect(second).toMatchObject({ ran: false, skipped: "failed" });
+      expect(readState(h.dataDir).episode.lowestFreeBytes).toBe(0.9 * GIB);
+      // failed runs are never suppressed (original behaviour)
+      expect(h.notifies).toHaveLength(2);
+      h.guard.dispose();
+    });
+
+    it("does not carry a stale minimum into a later episode", async () => {
+      let t = Date.parse("2026-12-13T08:00:00.000Z");
+      const samples = [0.8 * GIB, 11 * GIB];
+      const h = makeHarness({ withScript: true, cooldownMs: 0, statfsFree: () => samples.shift() ?? 1.5 * GIB, now: () => t });
+      await h.guard.respondToDiskPressure("low-water");
+      expect(readState(h.dataDir).episode.lowestFreeBytes).toBe(0.8 * GIB);
+
+      t += 7 * 3600e3; // past the 6 h decision window
+      samples.push(1.7 * GIB, 1.5 * GIB);
+      await h.guard.respondToDiskPressure("low-water");
+      const ep = readState(h.dataDir).episode;
+      expect(ep.startedAt).toBe(new Date(t).toISOString());
+      expect(ep.lowestFreeBytes).toBe(1.5 * GIB);
+      h.guard.dispose();
+    });
+
+    it("leaves cooldown admission and the announced level untouched", async () => {
+      const t = Date.parse("2026-12-13T08:00:00.000Z");
+      const samples = [0.8 * GIB, 1.5 * GIB];
+      const h = makeHarness({ withScript: true, statfsFree: () => samples.shift() ?? 1.5 * GIB, now: () => t });
+      await h.guard.respondToDiskPressure("low-water");
+      const ep = readState(h.dataDir).episode;
+      expect(ep.lowestFreeBytes).toBe(0.8 * GIB);
+      // the notice still reports the post-cleanup level; dedup compares against it
+      expect(ep.lastNoticeFreeBytes).toBe(1.5 * GIB);
+      expect(await h.guard.respondToDiskPressure("error-hook")).toEqual({ ran: false, skipped: "cooldown" });
+      expect(h.calls).toHaveLength(1);
+      expect(h.notifies).toHaveLength(1);
+      h.guard.dispose();
+    });
+  });
+
   it("does not re-alert an unchanged zero-free level", async () => {
     const h = makeHarness({ withScript: true, cooldownMs: 0, statfsFree: () => 0 });
     for (let i = 0; i < 4; i++) await h.guard.respondToDiskPressure("low-water");

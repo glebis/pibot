@@ -67,6 +67,16 @@ function errText(e: unknown): string {
   return String(e);
 }
 
+/** Minimum of the known low and every non-null sample; null only when nothing is known. */
+function foldLowest(lowest: number | null, samples: ReadonlyArray<number | null>): number | null {
+  let min = lowest;
+  for (const s of samples) {
+    if (s === null || !Number.isFinite(s)) continue;
+    min = min === null ? s : Math.min(min, s);
+  }
+  return min;
+}
+
 function humanBytes(n: number): string {
   const units = ["B", "KB", "MB", "GB", "TB"];
   let v = n;
@@ -391,7 +401,9 @@ export class DiskGuard {
     };
 
     const free = freeAfter ?? freeBefore;
-    const episode = this.advanceEpisode(free, now, outcome);
+    // Severity, dedup and the announced level stay on the post-cleanup reading; the
+    // episode low folds every probe of this run (bd pibot-78qw).
+    const episode = this.advanceEpisode(free, now, outcome, [freeBefore, freeAfter]);
     const escalation = this.sustainedEscalation(now);
     if (escalation) {
       this.markEpisodeNotice("escalation", free, now);
@@ -490,6 +502,7 @@ export class DiskGuard {
     freeNow: number | null,
     now: number,
     outcome: ResponseOutcome,
+    samples: ReadonlyArray<number | null> = [freeNow],
   ): { notify: boolean; kind: "pressure" | "critical" | "failure" } {
     const severity = this.severityOf(freeNow);
     const effective: "pressure" | "critical" = severity === "critical" ? "critical" : "pressure";
@@ -500,7 +513,8 @@ export class DiskGuard {
     if (!ep || expired) {
       ep = {
         startedAt: new Date(now).toISOString(),
-        lowestFreeBytes: freeNow,
+        // a fresh episode never inherits the expired one's low
+        lowestFreeBytes: foldLowest(null, samples),
         worstSeverity: effective,
         lastNoticeAt: new Date(now).toISOString(),
         lastNoticeKind: effective,
@@ -515,9 +529,7 @@ export class DiskGuard {
     const reference = ep.lastNoticeKind === "recovery" || ep.lastNoticeFreeBytes == null
       ? ep.lowestFreeBytes
       : ep.lastNoticeFreeBytes;
-    if (freeNow !== null) {
-      ep.lowestFreeBytes = ep.lowestFreeBytes === null ? freeNow : Math.min(ep.lowestFreeBytes, freeNow);
-    }
+    ep.lowestFreeBytes = foldLowest(ep.lowestFreeBytes, samples);
 
     if (!outcome.ran) {
       ep.lastNoticeAt = new Date(now).toISOString();
@@ -569,7 +581,17 @@ export class DiskGuard {
       this.log("[disk-guard] pressure episode closed after the decision window");
       return;
     }
-    if (ep.recoveryNotified) return;
+    // A healthy sample is still a sample of this episode: fold it before any notice
+    // renders "lowest …" (bd pibot-78qw). Persisted only when it changes the low.
+    const lowest = foldLowest(ep.lowestFreeBytes, [freeNow]);
+    if (ep.recoveryNotified) {
+      if (lowest !== ep.lowestFreeBytes) {
+        ep.lowestFreeBytes = lowest;
+        this.saveState();
+      }
+      return;
+    }
+    ep.lowestFreeBytes = lowest;
 
     ep.recoveredAt = new Date(now).toISOString();
     ep.recoveryNotified = true;
