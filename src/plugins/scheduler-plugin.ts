@@ -14,9 +14,13 @@ export interface SchedulerPluginDeps {
   getQuietHours?: () => { from: string; to: string } | undefined;
 }
 
-/** Appended to schedule_list (bd pibot-cida): scan, review, approval and publication stay distinct. */
+/**
+ * Appended to schedule_list (bd pibot-cida): scan, review, approval and publication stay distinct.
+ * It states what schedule metadata can and cannot prove. It must not deny an approval that exists
+ * in the canonical approval record/context, and it must not infer one from titles or detail prose.
+ */
 export const SCHEDULE_NOT_APPROVAL_NOTE =
-  "Note: a scheduled item is only a wake/delivery time. No schedule records owner approval, so none of these is an approved publication slot.";
+  "Note: a scheduled item is only a wake/delivery time. Schedule metadata alone (title, detail, time, recurrence) does not establish owner approval to publish; check the canonical approval record or conversation context before treating any item as approved.";
 
 const KINDS = `one of: reminder (ping me), task (something I must do), note (capture this later), subject (recurring topic to think about), custom`;
 

@@ -111,11 +111,41 @@ describe("scheduler plugin", () => {
       const { tools } = pluginFor();
       const job = scanOnlyJob();
       const listed = (await tools.get("schedule_list")!.execute("l1", {})).content[0].text as string;
-      expect(listed).toContain("No schedule records owner approval");
+      expect(listed).toContain("Schedule metadata alone");
+      expect(listed).toContain("does not establish owner approval");
       expect(listed.split("\n").filter((l) => l.startsWith("- [")).join("\n")).not.toMatch(/approved|published/i);
       // listing is read-only: nothing about the stored job changed
       expect(job).toMatchObject({ status: "pending", dueAt: SCAN_DUE, kind: "task", delivery: "agent" });
       expect(job.repeat).toBeUndefined();
+    });
+
+    // Review finding: the old note categorically said "none of these is an approved publication
+    // slot", which denied an approval that may exist in the canonical approval record/context.
+    it("neither denies an externally recorded approval nor asserts one from schedule prose", async () => {
+      const { tools } = pluginFor();
+      scanOnlyJob(); // approval-required scan
+      const approved = scheduler.create({
+        agentId: "a1", chat: { transport: "test", chatId: "c1" }, title: "Publish approved draft",
+        detail: "owner approved this draft in the review thread; publish at the slot",
+        kind: "task", dueAt: Date.now() + 7200_000, wake: "normal", delivery: "agent",
+        digest: { timeZone: "Europe/Berlin", authorization: "scheduled" },
+      });
+      const listed = (await tools.get("schedule_list")!.execute("l1", {})).content[0].text as string;
+      expect(listed).toContain("Publish approved draft");
+      expect(listed).toContain("Research scan");
+      // no categorical denial of approval held elsewhere
+      expect(listed).not.toMatch(/none of these is an approved/i);
+      expect(listed).not.toMatch(/no schedule records owner approval/i);
+      // one constant note for both items: points at the canonical record, adds no verdict per item
+      expect(listed).toContain("check the canonical approval record or conversation context");
+      expect(listed.match(/Schedule metadata alone/g)).toHaveLength(1);
+      const lines = listed.split("\n").filter((l) => l.startsWith("- ["));
+      const scanLine = lines.find((l) => l.includes("Research scan"))!;
+      const pubLine = lines.find((l) => l.includes("Publish approved draft"))!;
+      // item lines only echo stored title/detail; the host adds no approval status of its own
+      expect(scanLine).not.toMatch(/approved/i);
+      expect(pubLine.replace(approved.title, "").replace(approved.detail!, "")).not.toMatch(/approv/i);
+      expect(approved).toMatchObject({ status: "pending", kind: "task", delivery: "agent" });
     });
 
     it("keeps explicit recurrence visible and unchanged", async () => {
