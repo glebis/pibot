@@ -4,9 +4,12 @@ import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { InlineExtension } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { savedExamples } from "../core/saved-vault-search.js";
 import { truncate } from "../core/util.js";
 
 const DEFAULT_MAX_BYTES = 256 * 1024;
+// Match typographic apostrophes/quotes in recalled titles without changing token AND semantics.
+const searchText = (text: string) => text.normalize("NFKC").toLowerCase().replace(/[‘’]/g, "'");
 const READ_CHAR_LIMIT = 20_000;
 const DEFAULT_LOG_SECTION = "Log";
 /** A lock whose recorded holder is provably gone may be reclaimed after this long. */
@@ -20,6 +23,8 @@ export interface VaultPluginDeps {
   vaultDir: string;
   /** max bytes accepted by vault_read and vault_write */
   maxBytes?: number;
+  /** Host-bounded automatic continuation of empty search pages (1–6, default1). */
+  emptySearchPages?: number;
 }
 
 type ReadSnapshot =
@@ -343,58 +348,108 @@ export function vaultPlugin(deps: VaultPluginDeps): InlineExtension {
       pi.registerTool({
         name: "vault_search",
         label: "Search vault",
-        description: "Discover exact vault-relative note paths by case-insensitive words in filenames or text. Searches live files, not an index. Use before guessing paths. Bounded results explicitly report partial coverage; narrow path when incomplete. Hidden directories and symlinks are excluded.",
+        description: "Discover exact vault-relative note paths by case-insensitive words in filenames or text. Use short distinctive keywords, not a whole question: every word must match. Searches live files, not an index. When nextOffset is returned, continue with the same query/path and that offset before claiming absence. Hidden directories and symlinks are excluded.",
         parameters: Type.Object({
           query: Type.String({ minLength: 1, maxLength: 200 }),
+          saved: Type.Optional(Type.Boolean({description:"Search only top-level Tools and Sources notes for up to three ranked examples with line, hash and modified time. Do not combine with path."})),
           path: Type.Optional(Type.String({ description: "Vault-relative directory to search; omit for vault root" })),
+          offset: Type.Optional(Type.Integer({ minimum: 0, maximum: 1_000_000, description: "Continuation entry offset from nextOffset; keep the same query and path. Not supported for saved:true." })),
         }),
         async execute(_tcid, params) {
+          if (params.saved) {
+            if (params.path || params.offset !== undefined) return refuse("saved search has fixed roots and no offset; use a scoped ordinary search for continuation");
+            try {
+              const data = await savedExamples(vaultDir,params.query,maxBytes);
+              return { content:[{type:"text",text:JSON.stringify(data)}],details:{ok:true} };
+            } catch { return refuse("saved examples unavailable or query invalid"); }
+          }
           const scope = params.path && params.path !== "." ? resolveInsideVault(params.path) : vaultDir;
           if (!scope || !fs.existsSync(scope)) return refuse("search scope must be an existing directory inside the vault");
-          const words = params.query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+          const words = searchText(params.query).trim().split(/\s+/).map(word => word.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "")).filter(Boolean);
           if (!words.length) return refuse("query must contain words");
-          const matches: Array<{ path: string; excerpt: string }> = [];
-          let entries = 0, bytes = 0, skipped = 0, complete = true;
-          const started = Date.now();
-          const walk = async (dir: string): Promise<void> => {
-            if (!complete) return;
-            let handle;
-            try {
-              handle = await fs.promises.opendir(dir);
-              for await (const entry of handle) {
-                if (++entries > 5000 || Date.now() - started > 2000 || matches.length >= 30) { complete = false; break; }
-                if (entry.name.startsWith(".") || entry.isSymbolicLink()) continue;
-                const target = resolveInsideVault(path.join(dir, entry.name));
-                if (!target) { skipped++; continue; }
-                if (entry.isDirectory()) { await walk(target); if (!complete) break; continue; }
-                if (!entry.isFile() || !/\.(md|txt|mdx)$/i.test(entry.name)) continue;
-                let file;
-                try {
-                  file = await fs.promises.open(target, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-                  const stat = await file.stat();
-                  if (!stat.isFile() || stat.size > maxBytes) { skipped++; continue; }
-                  if (bytes + stat.size > 8 * 1024 * 1024) { complete = false; break; }
-                  const buffer = Buffer.alloc(stat.size);
-                  const read = await file.read(buffer, 0, buffer.length, 0);
-                  bytes += read.bytesRead;
-                  const text = buffer.subarray(0, read.bytesRead).toString("utf8");
-                  if (text.includes("\0")) { skipped++; continue; }
-                  const relative = path.relative(vaultDir, target);
-                  const haystack = (relative + "\n" + text).toLowerCase();
-                  if (words.every(word => haystack.includes(word))) {
-                    const at = Math.max(0, text.toLowerCase().indexOf(words[0]));
-                    matches.push({ path: relative, excerpt: text.slice(Math.max(0, at - 80), at + 240) });
+          const offset = params.offset ?? 0;
+          if (!Number.isSafeInteger(offset) || offset < 0 || offset > 1_000_000) return refuse("invalid search offset");
+          const scanPage = async (offset: number) => {
+            const matches: Array<{ path: string; excerpt: string }> = [];
+            let entries = 0, bytes = 0, skipped = 0, complete = true;
+            let nextOffset: number | null = null;
+            const started = Date.now();
+            const walk = async (dir: string): Promise<void> => {
+              if (!complete) return;
+              let handle;
+              try {
+                handle = await fs.promises.opendir(dir);
+                for await (const entry of handle) {
+                  entries++;
+                  // Resume enumeration without rereading the same first 8MiB. Enumeration itself
+                  // stays time-bounded; if the prefix cannot be resumed, return no advancing cursor.
+                  if (entries <= offset && Date.now() - started > 2000) { complete = false; break; }
+                  if (entries <= offset) {
+                    // A directory still needs walking to count the same recursive entry stream.
+                    if (!entry.name.startsWith(".") && !entry.isSymbolicLink() && entry.isDirectory()) {
+                      const target = resolveInsideVault(path.join(dir, entry.name));
+                      if (target) { await walk(target); if (!complete) break; }
+                    }
+                    continue;
                   }
-                } catch { skipped++; }
-                finally { await file?.close(); }
-              }
-            } catch { skipped++; }
+                  if (entries - offset > 5000 || Date.now() - started > 2000 || matches.length >= 30) { complete = false; nextOffset = entries - 1; break; }
+                  if (entry.name.startsWith(".") || entry.isSymbolicLink()) continue;
+                  const target = resolveInsideVault(path.join(dir, entry.name));
+                  if (!target) { skipped++; continue; }
+                  if (entry.isDirectory()) { await walk(target); if (!complete) break; continue; }
+                  if (!entry.isFile() || !/\.(md|txt|mdx)$/i.test(entry.name)) continue;
+                  let file;
+                  try {
+                    file = await fs.promises.open(target, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+                    const stat = await file.stat();
+                    if (!stat.isFile() || stat.size > maxBytes) { skipped++; continue; }
+                    if (bytes + stat.size > 8 * 1024 * 1024) { complete = false; nextOffset = entries - 1; break; }
+                    const buffer = Buffer.alloc(stat.size);
+                    const read = await file.read(buffer, 0, buffer.length, 0);
+                    bytes += read.bytesRead;
+                    const text = buffer.subarray(0, read.bytesRead).toString("utf8");
+                    if (text.includes("\0")) { skipped++; continue; }
+                    const relative = path.relative(vaultDir, target);
+                    const haystack = searchText(relative + "\n" + text);
+                    if (words.every(word => haystack.includes(word))) {
+                      const at = Math.max(0, text.toLowerCase().indexOf(words[0]));
+                      matches.push({ path: relative, excerpt: text.slice(Math.max(0, at - 80), at + 240) });
+                    }
+                  } catch { skipped++; }
+                  finally { await file?.close(); }
+                }
+              } catch { skipped++; }
+            };
+            await walk(scope);
+            if (nextOffset !== null && nextOffset <= offset) nextOffset = null;
+            const report = { scope: path.relative(vaultDir, scope) || ".", source: "live-files", searchedAt: new Date().toISOString(), complete: offset === 0 && complete && skipped === 0, pageComplete: complete && skipped === 0, scanComplete: complete, offset, nextOffset, entries, bytes, skipped, matches,
+              coverage: "Markdown/text files only; hidden entries and symlinks excluded. Continuation uses filesystem enumeration order; concurrent changes can shift entries, so pages are not a consistent snapshot.",
+              next: nextOffset !== null ? "Partial page: call vault_search with the same query/path and offset=nextOffset. Do not repeat offset 0 or infer absence. Read promising matched paths now."
+                : offset > 0 && complete && skipped === 0 ? "End of continuation. This page excludes earlier entries: combine it with prior pages. It is not a new complete scan of the scope. Read a matched exact path with vault_read."
+                : !complete || skipped ? "Partial coverage without a continuation: narrow path, report unreadable/skipped files or the enumeration time limit; do not infer vault-wide absence."
+                : "Read a matched exact path with vault_read." };
+            return report;
           };
-          await walk(scope);
-          const report = { scope: path.relative(vaultDir, scope) || ".", source: "live-files", searchedAt: new Date().toISOString(), complete: complete && skipped === 0, entries, bytes, skipped, matches,
-            coverage: "Markdown/text files only; hidden entries and symlinks excluded. Concurrent changes are not a consistent snapshot.",
-            next: !complete || skipped ? "Partial coverage: narrow path to a subdirectory; do not infer vault-wide absence." : "Read a matched exact path with vault_read." };
-          return { content: [{ type: "text", text: JSON.stringify(report) }], details: { ok: true } };
+          const pageLimit = Number.isSafeInteger(deps.emptySearchPages) ? Math.max(1, Math.min(6, deps.emptySearchPages!)) : 1;
+          let report = await scanPage(offset);
+          const pageOffsets = [offset];
+          let totalBytes = report.bytes, totalSkipped = report.skipped;
+          // The host, not the model, advances zero-result pages. Stop at a hit or the
+          // explicit resource cap; never change the query or widen the authorized scope.
+          while (!report.matches.length && report.nextOffset !== null && pageOffsets.length < pageLimit) {
+            const next = report.nextOffset;
+            if (next <= pageOffsets[pageOffsets.length - 1]) break;
+            report = await scanPage(next);
+            pageOffsets.push(next);
+            totalBytes += report.bytes;
+            totalSkipped += report.skipped;
+          }
+          const result = { ...report, offset, complete: offset === 0 && report.scanComplete && totalSkipped === 0,
+            pageComplete: report.scanComplete && totalSkipped === 0, bytes: totalBytes, skipped: totalSkipped,
+            next: offset === 0 && report.scanComplete && totalSkipped === 0 ? "The host scanned all reported pages in this scope. Read a matched exact path with vault_read. A keyword miss does not establish save history." : report.next,
+            pagesScanned: pageOffsets.length, pageOffsets,
+            pageLimits: { bytes: 8 * 1024 * 1024, entries: 5000, ms: 2000, maxPages: pageLimit } };
+          return { content: [{ type: "text", text: JSON.stringify(result) }], details: { ok: true } };
         },
       });
 

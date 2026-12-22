@@ -91,9 +91,74 @@ describe("vault plugin", () => {
     const report = JSON.parse(result.content[0].text);
     expect(report.matches).toHaveLength(30);
     expect(report.complete).toBe(false);
-    expect(report.next).toContain("narrow path");
+    expect(report.nextOffset).toBeGreaterThan(0);
+    expect(report.next).toContain("same query/path");
     const narrow = await tools.get("vault_search")!.execute("s", { query: "note-31", path: "Sources" });
     expect(JSON.parse(narrow.content[0].text).matches[0].path).toBe("Sources/note-31.md");
+  });
+
+  it("continues beyond the byte cap instead of rescanning the first prefix", async () => {
+    const sources = path.join(vaultDir, "Sources");
+    fs.mkdirSync(sources);
+    for (let i = 0; i < 48; i++) fs.writeFileSync(path.join(sources, `filler-${i}.md`), "unrelated ".repeat(22_000));
+    // Choose the last actual enumeration entry, not an assumed alphabetical order.
+    const names: string[] = [];
+    for await (const entry of await fs.promises.opendir(sources)) names.push(entry.name);
+    const target = names.at(-1)!;
+    fs.writeFileSync(path.join(sources, target), "# Needle — the desired talk\nhttps://example.com/talk");
+    const { pi, tools } = captureTools();
+    factoryOf(vaultPlugin({ vaultDir }))(pi);
+    const search = tools.get("vault_search")!;
+    const first = JSON.parse((await search.execute("s", { path: "Sources", query: "needle" })).content[0].text);
+    expect(first).toMatchObject({ complete: false, matches: [], offset: 0 });
+    expect(first.nextOffset).toBeGreaterThan(0);
+    const next = JSON.parse((await search.execute("s", { path: "Sources", query: "needle", offset: first.nextOffset })).content[0].text);
+    expect(next).toMatchObject({ complete: false, pageComplete: true, nextOffset: null });
+    expect(next.matches.map((m: { path: string }) => m.path)).toEqual([`Sources/${target}`]);
+    expect(next.bytes).toBeLessThan(8 * 1024 * 1024);
+  });
+
+  it("continues nested result-limit pages without duplicating or losing unchanged files", async () => {
+    fs.mkdirSync(path.join(vaultDir, "Sources", "nested"), { recursive: true });
+    for (let i = 0; i < 35; i++) fs.writeFileSync(path.join(vaultDir, "Sources", "nested", `note-${i}.md`), "needle");
+    const { pi, tools } = captureTools();
+    factoryOf(vaultPlugin({ vaultDir }))(pi);
+    const first = JSON.parse((await tools.get("vault_search")!.execute("s", { query: "needle" })).content[0].text);
+    const second = JSON.parse((await tools.get("vault_search")!.execute("s", { query: "needle", offset: first.nextOffset })).content[0].text);
+    expect(first.matches).toHaveLength(30);
+    expect(second.matches).toHaveLength(5);
+    expect(new Set([...first.matches, ...second.matches].map(m => m.path)).size).toBe(35);
+    expect(second).toMatchObject({ complete: false, pageComplete: true, nextOffset: null });
+  });
+
+  it("host-continues empty pages for Knower and keeps strict per-page limits", async () => {
+    const sources = path.join(vaultDir, "Sources");
+    fs.mkdirSync(sources);
+    for (let i = 0; i < 48; i++) fs.writeFileSync(path.join(sources, `filler-${i}.md`), "unrelated ".repeat(22_000));
+    const names: string[] = [];
+    for await (const entry of await fs.promises.opendir(sources)) names.push(entry.name);
+    const target = names.at(-1)!;
+    fs.writeFileSync(path.join(sources, target), "needle https://example.com/talk");
+    const { pi, tools } = captureTools();
+    factoryOf(vaultPlugin({ vaultDir, emptySearchPages: 6 }))(pi);
+    const result = JSON.parse((await tools.get("vault_search")!.execute("s", { path: "Sources", query: "needle" })).content[0].text);
+    expect(result.matches[0].path).toBe(`Sources/${target}`);
+    expect(result.pagesScanned).toBe(2);
+    expect(result.pageOffsets[1]).toBeGreaterThan(result.pageOffsets[0]);
+    expect(result).toMatchObject({ complete: true, skipped: 0, nextOffset: null });
+    expect(result.bytes).toBeGreaterThan(8 * 1024 * 1024);
+    expect(result.pageLimits).toEqual({ bytes: 8 * 1024 * 1024, entries: 5000, ms: 2000, maxPages: 6 });
+  });
+
+  it("matches typographic recalled titles and refuses invalid or saved-search offsets", async () => {
+    fs.writeFileSync(path.join(vaultDir, "talk.md"), "Let's Open Source the World");
+    const { pi, tools } = captureTools();
+    factoryOf(vaultPlugin({ vaultDir }))(pi);
+    const search = tools.get("vault_search")!;
+    const result = JSON.parse((await search.execute("s", { query: "“Let’s Open Source the World”." })).content[0].text);
+    expect(result.matches[0].path).toBe("talk.md");
+    for (const offset of [-1, 0.5, 1_000_001]) expect((await search.execute("s", { query: "needle", offset })).details.ok).toBe(false);
+    expect((await search.execute("s", { query: "needle", saved: true, offset: 1 })).details.ok).toBe(false);
   });
 
   it("marks oversized text as incomplete rather than claiming absence", async () => {
@@ -108,6 +173,24 @@ describe("vault plugin", () => {
     const { pi, tools } = captureTools();
     factoryOf(vaultPlugin({ vaultDir }))(pi);
     expect([...tools.keys()].sort()).toEqual(["vault_log_append", "vault_read", "vault_search", "vault_stat", "vault_write"]);
+  });
+
+  it("saved search ranks fresh source notes and excludes nested, hidden and escaped files", async () => {
+    fs.mkdirSync(path.join(vaultDir, "Sources", "nested"), { recursive: true });
+    fs.mkdirSync(path.join(vaultDir, "Tools"));
+    fs.writeFileSync(path.join(vaultDir, "Sources", "artcraft.md"), "# ArtCraft\nPhotoshop InDesign Premiere\nhttps://example.com/talk");
+    fs.writeFileSync(path.join(vaultDir, "Sources", "nested", "other.md"), "ArtCraft");
+    fs.writeFileSync(path.join(vaultDir, "Sources", ".hidden.md"), "ArtCraft");
+    fs.writeFileSync(path.join(outsideDir, "outside.md"), "ArtCraft");
+    fs.symlinkSync(path.join(outsideDir, "outside.md"), path.join(vaultDir, "Sources", "escape.md"));
+    const { pi, tools } = captureTools();
+    factoryOf(vaultPlugin({ vaultDir }))(pi);
+    const result = JSON.parse((await tools.get("vault_search")!.execute("s", { query: "ArtCraft", saved: true })).content[0].text);
+    expect(result.matches.map((m: { path: string }) => m.path)).toEqual(["Sources/artcraft.md"]);
+    expect(result.matches[0].sha256).toBe(hash(fs.readFileSync(path.join(vaultDir, "Sources", "artcraft.md"), "utf8")));
+    expect(result.matches[0].line).toBe(1);
+    expect(result.complete).toBe(false); // The escaped file is a coverage gap, not access.
+    expect(result.next).toContain("does not establish absence");
   });
 
   it("vault_write creates parent dirs and writes a new note", async () => {

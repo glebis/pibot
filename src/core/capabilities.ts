@@ -46,6 +46,7 @@ import { linkTriageConfig, linkTriagePlugin } from "../plugins/link-triage-plugi
 import { EventLog } from "./events.js";
 import type { IntakeStore } from "./research-intake.js";
 import { LONG_AUDIO_RULE } from "./transcription-policy.js";
+import { KNOWER_SAVED_RETRIEVAL_POLICY } from "./saved-retrieval-policy.js";
 
 export interface CapabilityAgent { id: string; dir: string; manifest: AgentManifest }
 /**
@@ -281,7 +282,7 @@ export const CAPABILITY_REGISTRY: readonly CapabilityDefinition[] = [
     id: "vault-file", defaultEnabled: false, tools: ["vault_search", "vault_read", "vault_stat", "vault_write", "vault_log_append"],
     prompt: "Use vault_search to discover filenames and note content before guessing paths or asking the owner for title hints. Search reads live files; incomplete coverage is not evidence of absence, so narrow the search scope. vault_read reads files strictly inside the owner's Obsidian vault — the ground truth for personal context. vault_stat reports size, mtime and sha256 without returning content. Read freely; write only with owner intent or when following an established vault convention (e.g. Sources/ and Daily notes — match the existing note format exactly). For routine additions to an existing note (e.g. a Daily log line) use vault_log_append: it edits only the named section, skips duplicate entries, refuses a stale version, and never rewrites a file it could not read completely. vault_write creates a new note or deliberately replaces an existing one; replacement requires replace:true plus the expectedSha256 from vault_stat (a truncated vault_read has no hash and must never become a full replacement). A matching hash only proves the file has not changed since you read it; it is not authorization to write. Resolved paths must stay inside the vault; nothing outside it is accessible.",
     available: (ctx) => fs.existsSync(ctx.vaultDir),
-    create: (ctx) => vaultPlugin({ vaultDir: ctx.vaultDir }),
+    create: (ctx) => vaultPlugin({ vaultDir: ctx.vaultDir, emptySearchPages: ctx.agent.id === "knower" ? 6 : 1 }),
   },
   {
     id: "docs-file", defaultEnabled: false, tools: ["docs_read", "docs_list"],
@@ -408,6 +409,9 @@ export function resolveCapabilities(ctx: CapabilityContext, registry: readonly C
   return {
     ids: enabled.map((entry) => entry.id), extensions,
     tools: [...new Set(enabled.flatMap((entry) => [...entry.tools]))],
-    prompt: enabled.flatMap((entry) => entry.prompt ? [`- ${entry.prompt}`] : []).join("\n"), unavailable,
+    prompt: [
+      ...enabled.flatMap((entry) => entry.prompt ? [`- ${entry.prompt}`] : []),
+      ...(ctx.agent.id === "knower" && enabled.some(entry => entry.id === "vault-file") ? [KNOWER_SAVED_RETRIEVAL_POLICY] : []),
+    ].join("\n"), unavailable,
   };
 }

@@ -21,6 +21,14 @@ function capability(overrides: Partial<CapabilityDefinition> = {}): CapabilityDe
 }
 
 describe("capability registry", () => {
+  it("adds saved-source recovery policy only to Knower with an enabled vault capability", () => {
+    const vault = { ...CAPABILITY_REGISTRY.find(entry => entry.id === "vault-file")!, available: () => true };
+    const knower = { ...baseContext, agent: { ...baseContext.agent, id: "knower" } };
+    expect(resolveCapabilities(knower, [vault], ["vault-file"]).prompt).toContain("Saved-source lookup:");
+    expect(resolveCapabilities(knower, [vault], []).prompt).not.toContain("Saved-source lookup:");
+    expect(resolveCapabilities(baseContext, [vault], ["vault-file"]).prompt).not.toContain("Saved-source lookup:");
+    expect(resolveCapabilities(knower, [{ ...vault, available: () => false }], ["vault-file"]).prompt).not.toContain("Saved-source lookup:");
+  });
   it("keeps link triage off unless the scraper is explicitly opted in and shadow mode is enabled", () => {
     const definition = CAPABILITY_REGISTRY.find((item) => item.id === "link-triage")!;
     expect(definition).toMatchObject({ defaultEnabled: false, tools: ["link_triage_shadow"] });
