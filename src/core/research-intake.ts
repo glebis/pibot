@@ -315,12 +315,12 @@ export class ResearchWizard {
           return { sessionId: sess.id, status: "skipped", answers };
         }
         if (SKIP_RE.test(raw.choice) && !q.required) {
-          this.deps.store.recordAnswer(sess.id, q.key, { modality: modalityOf(raw), skipped: true, latencyMs: this.deps.now?.() ?? 0 - started, kind: q.kind, question: q.question });
+          this.deps.store.recordAnswer(sess.id, q.key, { modality: modalityOf(raw), skipped: true, latencyMs: Math.max(0, (this.deps.now?.() ?? Date.now()) - started), kind: q.kind, question: q.question });
           answers[q.key] = undefined;
           continue;
         }
         if (raw.timedOut || raw.replaced) {
-          this.deps.store.recordAnswer(sess.id, q.key, { modality: modalityOf(raw), skipped: true, latencyMs: this.deps.now?.() ?? 0 - started, kind: q.kind, question: q.question });
+          this.deps.store.recordAnswer(sess.id, q.key, { modality: modalityOf(raw), skipped: true, latencyMs: Math.max(0, (this.deps.now?.() ?? Date.now()) - started), kind: q.kind, question: q.question });
           if (q.required) {
             // a required question timing out ends the run — no re-ask loop
             this.deps.store.finishSession(sess.id, "skipped");

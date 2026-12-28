@@ -117,3 +117,46 @@ describe("ResearchWizard", () => {
     expect(store.get(r.sessionId)!.answers[0]).toMatchObject({ key: "topic", skipped: true, modality: "none" });
   });
 });
+it("records elapsed time for an optional skip and a replaced prompt", async () => {
+  const store = new IntakeStore(tmpDir());
+  const { ask } = scriptedAsk([
+    { choice: "metrics", index: 0 },
+    { choice: "skip", via: "text" },
+    { replaced: true },
+  ]);
+  let now = 1_700_000_000_000;
+  const wizard = new ResearchWizard({
+    store,
+    now: () => now,
+    ask: async (...args) => {
+      now += 125;
+      return ask(...args);
+    },
+  });
+  const result = await wizard.run("assistant", CHAT, "fixture", Q);
+  expect(result.status).toBe("completed");
+  expect(store.get(result.sessionId)!.answers.slice(1)).toMatchObject([
+    { key: "depth", skipped: true, latencyMs: 125 },
+    { key: "notes", skipped: true, latencyMs: 125 },
+  ]);
+});
+
+it("uses the default clock for a required timeout", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    const store = new IntakeStore(tmpDir());
+    const wizard = new ResearchWizard({
+      store,
+      ask: async () => {
+        vi.setSystemTime(Date.now() + 250);
+        return { choice: "", index: -1, timedOut: true, via: "button" };
+      },
+    });
+    const result = await wizard.run("assistant", CHAT, "fixture", Q);
+    expect(result.status).toBe("skipped");
+    expect(store.get(result.sessionId)!.answers[0]).toMatchObject({ skipped: true, latencyMs: 250 });
+  } finally {
+    vi.useRealTimers();
+  }
+});
