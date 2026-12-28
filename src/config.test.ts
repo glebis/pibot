@@ -1,7 +1,8 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { testTmpDir } from "./test-temp.js";
 import { loadConfig } from "./config.js";
 
 const ENV_KEYS = ["TELEGRAM_BOT_TOKEN", "PIBOT_TRANSPORT", "PIBOT_DATA_DIR", "PIBOT_AGENTS_DIR", "PIBOT_DEFAULT_AGENT", "PIBOT_HEARTBEAT_MODEL", "TELEGRAM_ALLOWED_CHATS"] as const;
@@ -11,7 +12,16 @@ function clearEnv(): void {
 }
 
 describe("loadConfig", () => {
-  afterEach(() => clearEnv());
+  let cwd: string;
+  beforeEach(() => {
+    cwd = testTmpDir("pibot-config-");
+    vi.spyOn(process, "cwd").mockReturnValue(cwd);
+    expect(path.resolve(".env")).toBe(path.join(cwd, ".env"));
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    clearEnv();
+  });
 
   it("defaults to cli transport without a token", () => {
     clearEnv();
@@ -57,14 +67,10 @@ describe("loadConfig", () => {
 
   it("reads values from .env without clobbering real env", () => {
     clearEnv();
-    fs.writeFileSync(".env", "PIBOT_DEFAULT_AGENT=env-agent\nPIBOT_TRANSPORT=telegram\n");
+    fs.writeFileSync(path.join(cwd, ".env"), "PIBOT_DEFAULT_AGENT=env-agent\nPIBOT_TRANSPORT=telegram\n");
     process.env.PIBOT_TRANSPORT = "cli"; // real env must win
-    try {
-      const c = loadConfig();
-      expect(c.defaultAgentId).toBe("env-agent");
-      expect(c.transport).toBe("cli");
-    } finally {
-      fs.unlinkSync(".env");
-    }
+    const c = loadConfig();
+    expect(c.defaultAgentId).toBe("env-agent");
+    expect(c.transport).toBe("cli");
   });
 });
