@@ -9,7 +9,7 @@ import { childEnv } from "../core/child-env.js";
 import { publicationPreflight, type UploadCapability } from "../core/publication-preflight.js";
 import { classifyGroqPartsFailure, classifyKeySetupInvocation, formatProviderDiagnostic } from "../core/provider-diagnostics.js";
 import { truncate } from "../core/util.js";
-import { appendExecTrace, searchExecTrace, readExecArtifactExtract, ARTIFACT_MAX_PAGE_BYTES, ARTIFACT_PAGE_BYTES, type ExecTraceInput } from "./exec-trace.js";
+import { execRefusalReceipt, appendExecTrace, searchExecTrace, readExecArtifactExtract, ARTIFACT_MAX_PAGE_BYTES, ARTIFACT_PAGE_BYTES, type ExecTraceInput } from "./exec-trace.js";
 
 const execFileAsync = promisify(execFile);
 const GROQ_PARTS_SCRIPT = path.join(os.homedir(), ".agents/skills/groq-parts/scripts/groq_parts.py");
@@ -758,7 +758,7 @@ export function execPlugin(deps: ExecPluginDeps): InlineExtension {
         name: "exec_run",
         label: "Run allowlisted command",
         description:
-          "Run a command from this agent's vetted exec allowlist. Pass argv (array of strings, command first). NO shell: no pipes, redirections or substitutions — plain argv only. Binaries are resolved and matched against pinned entries; denied arguments (e.g. yt-dlp --exec, osascript -e) are refused. Long-running commands are capped by a timeout; output is truncated.",
+          "Run a command from this agent's vetted exec allowlist. Pass argv (array of strings, command first). NO shell: no pipes, redirections or substitutions — plain argv only. Binaries are resolved and matched against pinned entries; denied arguments (e.g. yt-dlp --exec, osascript -e) are refused. Long-running commands are capped by a timeout; output is truncated. On refusal, include the exec receipt (agent, callId, taskId if present, auditRecorded) in your report or handoff. Preserve it verbatim; do not retry a refused operation through another tool.",
         parameters: Type.Object({
           argv: Type.Array(Type.String({ description: "argument vector — command first, then arguments" }), { minItems: 1, maxItems: 64, description: "e.g. [\"yt-dlp\", \"--skip-download\", \"--list-subs\", URL]" }),
           taskId: Type.Optional(Type.String({ pattern: '^[A-Za-z0-9_:.-]{1,160}$', description: 'Task reference for audit lookup; metadata only, not authorization.' })),
@@ -769,9 +769,14 @@ export function execPlugin(deps: ExecPluginDeps): InlineExtension {
             try { appendExecTrace(deps.agentDir, { callId: _tcid, taskId: params.taskId, argv: params.argv, outcome, reason, exitCode }); return true; }
             catch { return false; }
           };
+          const refuseCall = (reason: string, auditRecorded: boolean): ExecToolResult => {
+            const receipt = execRefusalReceipt(deps.agentDir, _tcid, params.taskId, auditRecorded);
+            return { content: [{ type: "text", text: `refused: ${reason}\nexec receipt: ${JSON.stringify(receipt)}` }],
+              details: { ok: false, exitCode: null } };
+          };
           let resolved: Awaited<ReturnType<typeof resolveExec>>;
           try { resolved = await resolveExec(params.argv, deps, allowlist); }
-          catch { trace('refused', 'resolution failed'); return refuse('command resolution failed'); }
+          catch { return refuseCall('command resolution failed', trace('refused', 'resolution failed')); }
           if (resolved.error) {
             const reason = resolved.error.includes('not found') ? 'command missing'
               : resolved.error.includes('shell metacharacters') ? 'shell syntax denied'
@@ -780,10 +785,10 @@ export function execPlugin(deps: ExecPluginDeps): InlineExtension {
               : resolved.error.includes('value for') ? 'flag value denied'
               : resolved.error.includes('not on this agent') ? 'not allowlisted' : 'constraint denied';
             const logged = trace('refused', reason);
-            return refuse(resolved.error + (logged ? '' : ' (audit unavailable)'));
+            return refuseCall(resolved.error + (logged ? '' : ' (audit unavailable)'), logged);
           }
           // Fail closed before executing when durable diagnostic metadata cannot be recorded.
-          if (!trace('started')) return refuse('execution audit unavailable; command not started');
+          if (!trace('started')) return refuseCall('execution audit unavailable; command not started', false);
           const groqPartsExecution = resolved.argv[1] === GROQ_PARTS_SCRIPT;
           try {
             const { stdout, stderr } = await execFileAsync(resolved.argv[0], resolved.argv.slice(1), {

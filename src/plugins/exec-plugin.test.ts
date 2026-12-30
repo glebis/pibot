@@ -675,6 +675,21 @@ describe("exec plugin tool", () => {
   });
 
 describe('exec trace tools', () => {
+  it('reports an unavailable audit and never starts the command', async () => {
+    const dir = testTmpDir('exec-audit-unavailable-');
+    try {
+      const allowlist = makeFakeBins(dir);
+      fs.writeFileSync(path.join(dir, 'runtime'), 'not a directory');
+      const { pi, tools } = captureTools();
+      factoryOf(execPlugin({ agentDir: dir, workspace: dir, allowlist }))(pi);
+      const result = await tools.get('exec_run')!.execute('call-no-audit', { argv: [allowlist[0].bin] });
+      expect(result.details.ok).toBe(false);
+      expect(result.content[0].text).toContain('command not started');
+      expect(JSON.parse(result.content[0].text.split('exec receipt: ')[1]))
+        .toMatchObject({ callId: 'call-no-audit', auditRecorded: false });
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it('registers private audit search and confined output reader, and traces refusals', async () => {
     const dir = testTmpDir('exec-audit-tools-');
     try {
@@ -682,7 +697,11 @@ describe('exec trace tools', () => {
       factoryOf(execPlugin({ agentDir: dir, workspace: dir, allowlist: [] }))(pi);
       expect(tools.has('exec_audit_search')).toBe(true);
       expect(tools.has('exec_result_read')).toBe(true);
-      await tools.get('exec_run')!.execute('call-youtube', { argv: ['/bin/echo', 'https://youtube.com/shorts/N8mV_E3IcZU?token=SECRET'], taskId: 'task-short' });
+      const refusal = await tools.get('exec_run')!.execute('call-youtube', { argv: ['/bin/echo', 'https://youtube.com/shorts/N8mV_E3IcZU?token=SECRET'], taskId: 'task-short' });
+      const receipt = JSON.parse(refusal.content[0].text.split('exec receipt: ')[1]);
+      expect(receipt).toEqual({ agent: path.basename(dir), callId: 'call-youtube', taskId: 'task-short', auditRecorded: true });
+      expect(refusal.content[0].text).not.toContain('SECRET');
+
       const rows = await tools.get('exec_audit_search')!.execute('search', { query: 'task-short' });
       expect(rows.content[0].text).toContain('refused');
       expect(rows.content[0].text).toContain('call-youtube');

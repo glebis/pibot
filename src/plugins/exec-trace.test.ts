@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { appendExecTrace, searchExecTrace, readExecArtifact, readExecArtifactExtract, reconcileSnapshots, ARTIFACT_MAX_PAGE_BYTES } from './exec-trace.js';
+import { execRefusalReceipt, appendExecTrace, searchExecTrace, readExecArtifact, readExecArtifactExtract, reconcileSnapshots, ARTIFACT_MAX_PAGE_BYTES } from './exec-trace.js';
 
 const dirs: string[] = [];
 function temp() { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'exec-trace-')); dirs.push(d); return d; }
@@ -113,5 +113,15 @@ describe('private exec trace and artifact boundary', () => {
     const conflict = reconcileSnapshots(base, { ...base, totalBytes: 80 });
     expect(conflict.verdict).toBe('conflict');
     expect(conflict).toMatchObject({ note: expect.stringContaining('not one consistent snapshot') });
+  });
+});
+
+describe('portable refusal receipt', () => {
+  it('carries only bounded origin and lookup references', () => {
+    expect(execRefusalReceipt('/private/agents/knower', 'call-1', 'task-1', true))
+      .toEqual({ agent: 'knower', callId: 'call-1', taskId: 'task-1', auditRecorded: true });
+    const receipt = execRefusalReceipt('/private/agent\nSECRET', 'https://secret/?token=PRIVATE', 'x'.repeat(161), false);
+    expect(receipt).toEqual({ agent: '[invalid-id]', callId: '[invalid-id]', taskId: '[invalid-id]', auditRecorded: false });
+    expect(execRefusalReceipt('/private/agents/knower', 'call-2', undefined, false)).not.toHaveProperty('taskId');
   });
 });

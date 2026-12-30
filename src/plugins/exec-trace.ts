@@ -38,6 +38,11 @@ interface ExecTraceRow {
   times?: ExecTimes; authority?: ExecAuthority;
 }
 function safeId(value: string): string { return /^[\w:.-]{1,160}$/.test(value) ? value : '[invalid-id]'; }
+/** Portable metadata only: no argv, URLs, paths or arbitrary error text. */
+export function execRefusalReceipt(agentDir: string, callId: string, taskId: string | undefined, auditRecorded: boolean) {
+  return { agent: safeId(path.basename(agentDir)), callId: safeId(callId),
+    ...(taskId ? { taskId: safeId(taskId) } : {}), auditRecorded };
+}
 function videoIds(values: string[]): string[] {
   const ids = new Set<string>();
   for (const value of values) {
